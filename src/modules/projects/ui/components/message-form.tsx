@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { toast } from "sonner";
-import { useState } from "react";
-import { useForm }  from "react-hook-form";
+import { useState, useRef } from "react";
+import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import TextareaAutosize from "react-textarea-autosize";
 import { ArrowUpIcon, Loader2Icon } from "lucide-react";
@@ -14,13 +14,10 @@ import { FormField, Form } from "@/components/ui/form";
 import { Usage } from "./usage";
 import { useRouter } from "next/navigation";
 
-
-
-
-
 interface Props {
     projectId: string;
-};
+    isGenerating?: boolean;
+}
 
 const formSchema = z.object({
     value: z.string()
@@ -28,10 +25,11 @@ const formSchema = z.object({
     .max(1000, { message: "Valuse is too long"})
 })
 
-export const MessageForm = ({ projectId }: Props) => {
+export const MessageForm = ({ projectId, isGenerating = false }: Props) => {
     const queryClient = useQueryClient();
     const trpc = useTRPC();
     const router = useRouter();
+    const isSubmittingRef = useRef(false);
 
     const { data: usage } = useQuery(trpc.usage.status.queryOptions());
 
@@ -44,15 +42,16 @@ export const MessageForm = ({ projectId }: Props) => {
     }); 
 
     const createMessage = useMutation(trpc.messages.create.mutationOptions({
-        onSuccess: (data) => {
+        onSuccess: async () => {
             form.reset();
-            queryClient.invalidateQueries(
-                trpc.messages.getMany.queryOptions({ projectId }),
-            );
-            queryClient.invalidateQueries(
-                trpc.usage.status.queryOptions(),
-            );
-
+            await Promise.all([
+                queryClient.invalidateQueries(
+                    trpc.messages.getMany.queryOptions({ projectId }),
+                ),
+                queryClient.invalidateQueries(
+                    trpc.usage.status.queryOptions(),
+                ),
+            ]);
         },
         onError: (error) => {
             toast.error(error.message)
@@ -65,15 +64,24 @@ export const MessageForm = ({ projectId }: Props) => {
 
 
     const onSubmit = async (values: z.infer<typeof formSchema>) => {
-        await createMessage.mutateAsync({
-            value: values.value,
-            projectId,
-        });
+        if (isSubmittingRef.current || isBlocked) {
+            return;
+        }
+        isSubmittingRef.current = true;
+        try {
+            await createMessage.mutateAsync({
+                value: values.value,
+                projectId,
+            });
+        } finally {
+            isSubmittingRef.current = false;
+        }
     };
 
     const [isFocused, setIsFocused] = useState(false);
     const isPending = createMessage.isPending;
-    const isButtonDisabled = isPending || !form.formState.isValid;
+    const isBlocked = isPending || isGenerating;
+    const isButtonDisabled = isBlocked || !form.formState.isValid;
     const showUsage = !!usage; // This can be a prop or state to control the usage display
     
     
@@ -101,8 +109,12 @@ export const MessageForm = ({ projectId }: Props) => {
             render={({ field }) => (
                 <TextareaAutosize
                     {...field}
-                    disabled={isPending}
-                    placeholder="Type your message here..."
+                    disabled={isBlocked}
+                    placeholder={
+                        isGenerating
+                            ? "AI is generating your website..."
+                            : "Type your message here..."
+                    }
                     className="pt-4 resize-none border-none w-full outline-none bg-transparent"
                     onFocus={() => setIsFocused(true)}
                     onBlur={() => setIsFocused(false)}
@@ -111,7 +123,9 @@ export const MessageForm = ({ projectId }: Props) => {
                     onKeyDown={(e) => {
                         if(e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                             e.preventDefault();
-                            form.handleSubmit(onSubmit)(e);
+                            if (!isBlocked && form.formState.isValid) {
+                                form.handleSubmit(onSubmit)(e);
+                            }
                         }
                     }}
                 />

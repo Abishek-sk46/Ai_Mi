@@ -1,21 +1,21 @@
+import Image from "next/image";
 import { useTRPC } from "@/trpc/client";
 import { useSuspenseQuery } from "@tanstack/react-query";
-import { useEffect, useRef } from "react"
+import { useEffect, useRef } from "react";
 import { MessageCard } from "./message-card";
 import { MessageForm } from "./message-form";
-import { lastAssistantTextMessageContent } from "@/inngest/utils";
-import { ActivitySquare } from "lucide-react";
 import { Fragment } from "@/generated/prisma";
 import { MessageLoading } from "./MessageLoading";
+import {
+    computeGenerationRefetchInterval,
+    deriveGenerationState,
+} from "./generation-state";
 
 interface Props {
     projectId: string;
     activeFragment: Fragment | null;
     setActiveFragment: (fragment: Fragment | null) => void;
-
-
-};
-
+}
 
 export const MessagesContainer = ({
     projectId,
@@ -29,7 +29,10 @@ export const MessagesContainer = ({
     const { data: messages } = useSuspenseQuery(trpc.messages.getMany.queryOptions({
         projectId: projectId,
     }, {
-        refetchInterval: 2000,
+        refetchInterval: (query) => {
+            const data = query.state.data as Array<{ role: string; createdAt: Date | string }> | undefined;
+            return computeGenerationRefetchInterval({ messages: data });
+        },
     }));
 
     useEffect(() => {
@@ -47,13 +50,11 @@ export const MessagesContainer = ({
 
     }, [messages, setActiveFragment]);
 
+    const { isGenerating, isTimedOut } = deriveGenerationState({ messages });
+
     useEffect(() => {
         bottomRef.current?.scrollIntoView();
-
-    }, [messages.length]);
-
-    const lastMessage = messages[messages.length - 1];
-    const isLastMessageUser = lastMessage?.role === "USER";
+    }, [messages.length, isGenerating, isTimedOut]);
 
     return (
         <div className="flex flex-col flex-1 min-h-0">
@@ -75,16 +76,37 @@ export const MessagesContainer = ({
                             type={message.type}
                         />
                     ))}
-                    {isLastMessageUser && <MessageLoading />}
+                    {isGenerating && <MessageLoading />}
+                    {isTimedOut && (
+                        <div className="flex flex-col group px-2 pb-4 text-muted-foreground">
+                            <div className="flex items-center gap-2 pl-2 mb-2">
+                                <Image
+                                    src="/logo.svg"
+                                    alt="Vibe"
+                                    width={18}
+                                    height={18}
+                                    className="shrink-0"
+                                />
+                                <span className="text-sm font-medium">Vibe</span>
+                            </div>
+                            <div className="pl-8.5 flex flex-col gap-y-1">
+                                <p className="text-sm text-amber-600 dark:text-amber-400">
+                                    Generation took longer than expected or was interrupted.
+                                </p>
+                                <p className="text-xs text-muted-foreground">
+                                    You can submit a new prompt below to try again.
+                                </p>
+                            </div>
+                        </div>
+                    )}
                     <div ref={bottomRef} />
                 </div>
             </div>
             <div className="relative p-3 pt-1">
                 <div className="absolute -top-6 left-0 right-0 h-6 bg-gradient-to-b from-transparent to-background/70 pointer-events-none" />
-                <MessageForm projectId={projectId} />
+                <MessageForm projectId={projectId} isGenerating={isGenerating} />
             </div>
 
         </div>
     );
-
 };
