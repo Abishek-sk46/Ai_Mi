@@ -1,3 +1,5 @@
+import { refundCreditForUserMessage, RefundResult } from "@/lib/usage";
+
 export interface FailureMessageResult {
   id?: string;
   role?: "USER" | "ASSISTANT";
@@ -103,6 +105,14 @@ export interface FailurePrismaClient {
       };
     }) => Promise<FailureMessageResult>;
   };
+  project?: {
+    findUnique?: (args: {
+      where: { id: string };
+      select?: { userId?: boolean; [key: string]: unknown };
+    }) => Promise<{ userId?: string; [key: string]: unknown } | null>;
+  };
+  usage?: unknown;
+  $transaction?: unknown;
 }
 
 export interface FailureStepLike {
@@ -119,6 +129,7 @@ export interface HandleGenerationFailureParams {
 
 export interface HandleGenerationFailureResult {
   persisted: boolean;
+  refunded?: boolean;
   reason?:
     | "already_handled"
     | "missing_project_id"
@@ -211,6 +222,70 @@ export function extractFailureContext(event: unknown): ExtractedFailureContext {
     getPositiveNumber(anyEvent?.ts);
 
   return { projectId, userMessageId, promptValue, eventTimestamp };
+}
+
+/**
+ * Extracts originalWindowExpire timestamp from Inngest failure event.
+ */
+export function extractOriginalWindowExpire(event: unknown): string | null {
+  if (!event || typeof event !== "object") {
+    return null;
+  }
+  const anyEvent = event as Record<string, unknown>;
+  const eventData =
+    typeof anyEvent.data === "object" && anyEvent.data !== null
+      ? (anyEvent.data as Record<string, unknown>)
+      : undefined;
+  const innerEvent =
+    typeof eventData?.event === "object" && eventData.event !== null
+      ? (eventData.event as Record<string, unknown>)
+      : undefined;
+  const innerEventData =
+    typeof innerEvent?.data === "object" && innerEvent.data !== null
+      ? (innerEvent.data as Record<string, unknown>)
+      : undefined;
+
+  const getTrimmedString = (val: unknown): string | null => {
+    return typeof val === "string" && val.trim() ? val.trim() : null;
+  };
+
+  return (
+    getTrimmedString(innerEventData?.originalWindowExpire) ||
+    getTrimmedString(eventData?.originalWindowExpire) ||
+    getTrimmedString(anyEvent.originalWindowExpire)
+  );
+}
+
+/**
+ * Extracts userId from Inngest failure event.
+ */
+export function extractUserIdFromFailureEvent(event: unknown): string | null {
+  if (!event || typeof event !== "object") {
+    return null;
+  }
+  const anyEvent = event as Record<string, unknown>;
+  const eventData =
+    typeof anyEvent.data === "object" && anyEvent.data !== null
+      ? (anyEvent.data as Record<string, unknown>)
+      : undefined;
+  const innerEvent =
+    typeof eventData?.event === "object" && eventData.event !== null
+      ? (eventData.event as Record<string, unknown>)
+      : undefined;
+  const innerEventData =
+    typeof innerEvent?.data === "object" && innerEvent.data !== null
+      ? (innerEvent.data as Record<string, unknown>)
+      : undefined;
+
+  const getTrimmedString = (val: unknown): string | null => {
+    return typeof val === "string" && val.trim() ? val.trim() : null;
+  };
+
+  return (
+    getTrimmedString(innerEventData?.userId) ||
+    getTrimmedString(eventData?.userId) ||
+    getTrimmedString(anyEvent.userId)
+  );
 }
 
 /**
@@ -432,6 +507,8 @@ export async function handleGenerationFailure({
 }: HandleGenerationFailureParams): Promise<HandleGenerationFailureResult> {
   const { projectId, userMessageId, promptValue, eventTimestamp } =
     extractFailureContext(event);
+  const originalWindowExpire = extractOriginalWindowExpire(event);
+  const userId = extractUserIdFromFailureEvent(event);
   if (!projectId) {
     console.warn(
       "[code-agent] Could not extract projectId from failure event:",
@@ -595,9 +672,56 @@ export async function handleGenerationFailure({
       }
 
       if (existingAssistant) {
-        // This specific prompt already has its ASSISTANT response
+        // SUCCESS PROTECTION: RESULT messages must NEVER receive a refund
+        if (existingAssistant.type === "RESULT") {
+          return {
+            persisted: false,
+            refunded: false,
+            reason: "already_handled",
+            projectId,
+            messageId: existingAssistant.id,
+          };
+        }
+
+        // CRASH RECOVERY: An ASSISTANT ERROR already exists, but a prior crash or network error
+        // may have interrupted the refund transaction. Attempt an idempotent recovery refund:
+        let recoveryRefundResult: RefundResult | null = null;
+        if (
+          existingAssistant.type === "ERROR" &&
+          targetUserMessage &&
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (prisma as any).usage
+        ) {
+          const ownerUserId =
+            userId ||
+            (
+              await prisma.project?.findUnique?.({
+                where: { id: projectId },
+                select: { userId: true },
+              })
+            )?.userId;
+
+          if (ownerUserId) {
+            const refundFn = async () =>
+              await refundCreditForUserMessage({
+                userId: ownerUserId,
+                userMessageId: targetUserMessage.id,
+                originalWindowExpire,
+                prismaClient: prisma,
+              });
+
+            recoveryRefundResult = step
+              ? ((await step.run(
+                  "refund-recovery-credit",
+                  refundFn
+                )) as RefundResult)
+              : await refundFn();
+          }
+        }
+
         return {
           persisted: false,
+          refunded: recoveryRefundResult?.refunded ?? false,
           reason: "already_handled",
           projectId,
           messageId: existingAssistant.id,
@@ -653,8 +777,40 @@ export async function handleGenerationFailure({
       ? ((await step.run("save-terminal-failure", createFn)) as { id?: string })
       : await createFn();
 
+    // Execute credit refund for the failed prompt
+    let refundResult: RefundResult | null = null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if (targetUserMessage && (prisma as any).usage) {
+      const ownerUserId =
+        userId ||
+        (
+          await prisma.project?.findUnique?.({
+            where: { id: projectId },
+            select: { userId: true },
+          })
+        )?.userId;
+
+      if (ownerUserId) {
+        const refundFn = async () =>
+          await refundCreditForUserMessage({
+            userId: ownerUserId,
+            userMessageId: targetUserMessage.id,
+            originalWindowExpire,
+            prismaClient: prisma,
+          });
+
+        refundResult = step
+          ? ((await step.run(
+              "refund-generation-credit",
+              refundFn
+            )) as RefundResult)
+          : await refundFn();
+      }
+    }
+
     return {
       persisted: true,
+      refunded: refundResult?.refunded ?? false,
       projectId,
       messageId: created?.id,
     };

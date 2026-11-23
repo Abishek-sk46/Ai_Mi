@@ -36,6 +36,7 @@ import { getSandbox, lastAssistantTextMessageContent } from "./utils";
 
 import { prisma } from "@/lib/db";
 import { SANDBOX_TIMEOUT } from "./types";
+import { refundCreditForUserMessage } from "@/lib/usage";
 
 interface AgentState {
   summary: string;
@@ -106,6 +107,27 @@ export const codeAgentFunctions = inngest.createFunction(
           },
         });
       });
+
+      if (event.data.userMessageId) {
+        await step.run("refund-restore-error", async () => {
+          let userId = event.data.userId;
+          if (!userId) {
+            const project = await prisma.project.findUnique({
+              where: { id: event.data.projectId },
+              select: { userId: true },
+            });
+            userId = project?.userId;
+          }
+          if (userId) {
+            await refundCreditForUserMessage({
+              userId,
+              userMessageId: event.data.userMessageId,
+              originalWindowExpire: event.data.originalWindowExpire,
+              prismaClient: prisma,
+            });
+          }
+        });
+      }
 
       return {
         url: null,

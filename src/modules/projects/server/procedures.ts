@@ -1,10 +1,12 @@
 import { protectedProcedure, createTRPCRouter } from "@/trpc/init";
 import { z } from "zod";
+import { randomUUID } from "crypto";
 import { prisma } from "@/lib/db";
 import { inngest } from "@/inngest/client";
 import { generateSlug } from "random-word-slugs";
 import { TRPCError } from "@trpc/server";
-import { consumeCredits } from "@/lib/usage";
+import { consumeCredits, refundCreditForUserMessage } from "@/lib/usage";
+import { classifyInngestDispatchError } from "@/lib/inngest-errors";
 
 
 export const projectsRouter = createTRPCRouter({
@@ -77,22 +79,21 @@ export const projectsRouter = createTRPCRouter({
         value: z.string()
           .min(1, { message: "Value is required" })
           .max(1000, { message: "Value is too long " }),
-
       }),
-
     )
     .mutation(async ({ input, ctx }) => {
+      const userMessageId = randomUUID();
+      let consumption;
 
       try {
-        await consumeCredits();
+        consumption = await consumeCredits();
       } catch (error) {
         if (error instanceof Error) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Something went wrong",
           });
-        }
-        else {
+        } else {
           throw new TRPCError({
             code: "TOO_MANY_REQUESTS",
             message: "You have exceeded your free credits",
@@ -100,46 +101,96 @@ export const projectsRouter = createTRPCRouter({
         }
       }
 
+      const originalWindowExpire = consumption.expire?.toISOString() ?? null;
 
-
-
-
-
-
-
-
-
-
-      const createdProject = await prisma.project.create({
-        data: {
-          userId: ctx.auth.userId,
-          name: generateSlug(2, {
-            format: "kebab",
-          }),
-          messages: {
-            create: {
-              content: input.value,
-              role: "USER",
-              type: "RESULT",
+      let createdProject;
+      try {
+        createdProject = await prisma.project.create({
+          data: {
+            userId: ctx.auth.userId,
+            name: generateSlug(2, {
+              format: "kebab",
+            }),
+            messages: {
+              create: {
+                id: userMessageId,
+                content: input.value,
+                role: "USER",
+                type: "RESULT",
+              },
             },
           },
-        },
-        include: {
-          messages: true,
-        },
-      });
+          include: {
+            messages: true,
+          },
+        });
+      } catch (dbErr) {
+        console.error(
+          `[projects.create] Failed to create project for user ${ctx.auth.userId}:`,
+          dbErr
+        );
+        // Compensate credit synchronously:
+        await refundCreditForUserMessage({
+          userId: ctx.auth.userId,
+          userMessageId,
+          originalWindowExpire,
+        }).catch((refundErr) => {
+          console.error(
+            `[projects.create] Compensation refund failed for message ${userMessageId}:`,
+            refundErr
+          );
+        });
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to create project. Please try again.",
+        });
+      }
 
-      const initialUserMessage = createdProject.messages?.[0];
+      try {
+        await inngest.send({
+          id: userMessageId,
+          name: "code-agent/run",
+          data: {
+            value: input.value,
+            projectId: createdProject.id,
+            userMessageId,
+            userId: ctx.auth.userId,
+            originalWindowExpire,
+          },
+        });
+      } catch (dispatchErr) {
+        const errorType = classifyInngestDispatchError(dispatchErr);
+        if (errorType === "DEFINITE_REJECTION") {
+          console.error(
+            `[projects.create] Inngest definitely rejected event for message ${userMessageId}. Compensating credit.`,
+            dispatchErr
+          );
+          await refundCreditForUserMessage({
+            userId: ctx.auth.userId,
+            userMessageId,
+            originalWindowExpire,
+          }).catch((refundErr) => {
+            console.error(
+              `[projects.create] Compensation refund failed on dispatch rejection for message ${userMessageId}:`,
+              refundErr
+            );
+          });
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Generation dispatch failed. Credit has been refunded.",
+          });
+        }
 
-      await inngest.send({
-        name: "code-agent/run",
-        data: {
-          value: input.value,
-          projectId: createdProject.id,
-          userMessageId: initialUserMessage?.id,
-        },
-      });
-
+        console.error(
+          `[projects.create] Ambiguous Inngest dispatch error for message ${userMessageId}. Retaining credit to prevent double-refund vulnerability.`,
+          dispatchErr
+        );
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message:
+            "Generation request timed out or dispatch delayed. Please check project status shortly.",
+        });
+      }
 
       return createdProject;
     }),

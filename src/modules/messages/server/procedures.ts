@@ -1,9 +1,11 @@
 import { protectedProcedure, createTRPCRouter } from "@/trpc/init";
 import { z } from "zod";
+import { randomUUID } from "crypto";
 import { prisma } from "@/lib/db";
 import { inngest } from "@/inngest/client";
 import { TRPCError } from "@trpc/server";
-import { consumeCredits } from "@/lib/usage";
+import { consumeCredits, refundCreditForUserMessage } from "@/lib/usage";
+import { classifyInngestDispatchError } from "@/lib/inngest-errors";
 
 
 export const messagesRouter = createTRPCRouter({
@@ -69,42 +71,107 @@ export const messagesRouter = createTRPCRouter({
       }
 
 
-      try{
-      await consumeCredits();
-      }catch (error) {
+      const userMessageId = randomUUID();
+      let consumption;
+
+      try {
+        consumption = await consumeCredits();
+      } catch (error) {
         if (error instanceof Error) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: "Something went wrong",
           });
-        }
-        else {
+        } else {
           throw new TRPCError({
             code: "TOO_MANY_REQUESTS",
             message: "You have exceeded your free credits",
           });
         }
       }
-        
 
-      const createdMessage = await prisma.message.create({
-        data: {
-          projectId: input.projectId,
-          content: input.value,
-          role: "USER",
-          type: "RESULT",
-        },
-      });
+      const originalWindowExpire = consumption.expire?.toISOString() ?? null;
 
-      await inngest.send({
-        name: "code-agent/run",
-        data: {
-          value: input.value,
-          projectId: input.projectId,
-          userMessageId: createdMessage.id,
-        },
-      });
+      let createdMessage;
+      try {
+        createdMessage = await prisma.message.create({
+          data: {
+            id: userMessageId,
+            projectId: input.projectId,
+            content: input.value,
+            role: "USER",
+            type: "RESULT",
+          },
+        });
+      } catch (dbErr) {
+        console.error(
+          `[messages.create] Failed to create message for user ${ctx.auth.userId}:`,
+          dbErr
+        );
+        // Compensate credit synchronously:
+        await refundCreditForUserMessage({
+          userId: ctx.auth.userId,
+          userMessageId,
+          originalWindowExpire,
+        }).catch((refundErr) => {
+          console.error(
+            `[messages.create] Compensation refund failed for message ${userMessageId}:`,
+            refundErr
+          );
+        });
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to create message. Please try again.",
+        });
+      }
 
+      try {
+        await inngest.send({
+          id: userMessageId,
+          name: "code-agent/run",
+          data: {
+            value: input.value,
+            projectId: input.projectId,
+            userMessageId,
+            userId: ctx.auth.userId,
+            originalWindowExpire,
+          },
+        });
+      } catch (dispatchErr) {
+        const errorType = classifyInngestDispatchError(dispatchErr);
+        if (errorType === "DEFINITE_REJECTION") {
+          console.error(
+            `[messages.create] Inngest definitely rejected event for message ${userMessageId}. Compensating credit.`,
+            dispatchErr
+          );
+          await refundCreditForUserMessage({
+            userId: ctx.auth.userId,
+            userMessageId,
+            originalWindowExpire,
+          }).catch((refundErr) => {
+            console.error(
+              `[messages.create] Compensation refund failed on dispatch rejection for message ${userMessageId}:`,
+              refundErr
+            );
+          });
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Generation dispatch failed. Credit has been refunded.",
+          });
+        }
+
+        // Ambiguous network error (timeout, 504, connection reset):
+        // DO NOT refund at the API layer. The event may have been accepted.
+        console.error(
+          `[messages.create] Ambiguous Inngest dispatch error for message ${userMessageId}. Retaining credit to prevent double-refund vulnerability.`,
+          dispatchErr
+        );
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message:
+            "Generation request timed out or dispatch delayed. Please check project status shortly.",
+        });
+      }
 
       return createdMessage;
     }),
