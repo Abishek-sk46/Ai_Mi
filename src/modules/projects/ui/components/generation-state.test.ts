@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   computeGenerationRefetchInterval,
+  computeStatusPollingInterval,
   DEFAULT_GENERATION_TIMEOUT_MS,
   deriveGenerationState,
   GENERATION_POLL_INTERVAL_MS,
+  shouldInvalidateMessagesForStatus,
   type MessageLike,
 } from "./generation-state";
 
@@ -197,6 +199,183 @@ describe("TASK 07: Frontend Generation-State & Polling Reliability", () => {
         pollIntervalMs: 1500,
       });
       assert.equal(stoppedInterval, false);
+    });
+  });
+
+  describe("TASK 11D: Lightweight Status Polling & Transition Detection", () => {
+    it("triggers invalidation once when an unseen ASSISTANT RESULT or ERROR arrives", () => {
+      const userMsg = {
+        id: "msg-u1",
+        role: "USER",
+        createdAt: new Date("2026-11-25T10:00:00.000Z"),
+      };
+
+      // Still generating (USER) -> do not invalidate
+      assert.equal(
+        shouldInvalidateMessagesForStatus({
+          latestStatus: {
+            id: "msg-u1",
+            role: "USER",
+            type: "RESULT",
+            createdAt: userMsg.createdAt,
+          },
+          messages: [userMsg],
+          lastInvalidatedStatusId: null,
+        }),
+        false
+      );
+
+      // Completed with RESULT -> invalidate once
+      assert.equal(
+        shouldInvalidateMessagesForStatus({
+          latestStatus: {
+            id: "msg-a1",
+            role: "ASSISTANT",
+            type: "RESULT",
+            createdAt: new Date("2026-11-25T10:00:30.000Z"),
+          },
+          messages: [userMsg],
+          lastInvalidatedStatusId: null,
+        }),
+        true
+      );
+
+      // Duplicate check with same lastInvalidatedStatusId -> do not re-invalidate
+      assert.equal(
+        shouldInvalidateMessagesForStatus({
+          latestStatus: {
+            id: "msg-a1",
+            role: "ASSISTANT",
+            type: "RESULT",
+            createdAt: new Date("2026-11-25T10:00:30.000Z"),
+          },
+          messages: [userMsg],
+          lastInvalidatedStatusId: "msg-a1",
+        }),
+        false
+      );
+
+      // Completed with ERROR -> invalidate once
+      assert.equal(
+        shouldInvalidateMessagesForStatus({
+          latestStatus: {
+            id: "msg-err-1",
+            role: "ASSISTANT",
+            type: "ERROR",
+            createdAt: new Date("2026-11-25T10:00:30.000Z"),
+          },
+          messages: [userMsg],
+          lastInvalidatedStatusId: null,
+        }),
+        true
+      );
+    });
+
+    it("ignores stale cached ASSISTANT status from a previous turn when a new prompt is submitted", () => {
+      const messagesAfterNewPrompt = [
+        { id: "msg-u1", role: "USER", createdAt: new Date("2026-11-25T10:00:00.000Z") },
+        { id: "msg-a1", role: "ASSISTANT", createdAt: new Date("2026-11-25T10:00:20.000Z") },
+        { id: "msg-u2", role: "USER", createdAt: new Date("2026-11-25T10:01:00.000Z") },
+      ];
+
+      // msg-a1 is already in messages, so it must NOT trigger invalidation
+      assert.equal(
+        shouldInvalidateMessagesForStatus({
+          latestStatus: {
+            id: "msg-a1",
+            role: "ASSISTANT",
+            type: "RESULT",
+            createdAt: new Date("2026-11-25T10:00:20.000Z"),
+          },
+          messages: messagesAfterNewPrompt,
+          lastInvalidatedStatusId: null,
+        }),
+        false
+      );
+
+      // Polling must continue at 2000ms for msg-u2 despite stale msg-a1 in status cache
+      assert.equal(
+        computeStatusPollingInterval({
+          isGenerating: true,
+          latestStatus: {
+            id: "msg-a1",
+            role: "ASSISTANT",
+            type: "RESULT",
+            createdAt: new Date("2026-11-25T10:00:20.000Z"),
+          },
+          messages: messagesAfterNewPrompt,
+          now: new Date("2026-11-25T10:01:05.000Z").getTime(),
+        }),
+        GENERATION_POLL_INTERVAL_MS
+      );
+    });
+
+    it("polls at 2000ms while active and stops on completion, non-generating, or 5m timeout", () => {
+      const t0 = new Date("2026-11-25T10:00:00.000Z").getTime();
+      const userMsg = {
+        id: "msg-u1",
+        role: "USER",
+        createdAt: new Date(t0),
+      };
+
+      // Active USER status within timeout -> 2000ms
+      assert.equal(
+        computeStatusPollingInterval({
+          isGenerating: true,
+          latestStatus: {
+            id: "msg-u1",
+            role: "USER",
+            type: "RESULT",
+            createdAt: new Date(t0),
+          },
+          messages: [userMsg],
+          now: t0 + 10_000,
+        }),
+        GENERATION_POLL_INTERVAL_MS
+      );
+
+      // Unseen ASSISTANT completion -> stops polling (false)
+      assert.equal(
+        computeStatusPollingInterval({
+          isGenerating: true,
+          latestStatus: {
+            id: "msg-a1",
+            role: "ASSISTANT",
+            type: "RESULT",
+            createdAt: new Date(t0 + 15_000),
+          },
+          messages: [userMsg],
+          now: t0 + 16_000,
+        }),
+        false
+      );
+
+      // 5-minute timeout exceeded -> stops polling (false)
+      assert.equal(
+        computeStatusPollingInterval({
+          isGenerating: true,
+          latestStatus: {
+            id: "msg-u1",
+            role: "USER",
+            type: "RESULT",
+            createdAt: new Date(t0),
+          },
+          messages: [userMsg],
+          now: t0 + DEFAULT_GENERATION_TIMEOUT_MS + 1,
+        }),
+        false
+      );
+
+      // Not generating -> stops polling (false)
+      assert.equal(
+        computeStatusPollingInterval({
+          isGenerating: false,
+          latestStatus: undefined,
+          messages: [],
+          now: t0,
+        }),
+        false
+      );
     });
   });
 });

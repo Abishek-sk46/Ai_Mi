@@ -1,14 +1,15 @@
 import Image from "next/image";
 import { useTRPC } from "@/trpc/client";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { MessageCard } from "./message-card";
 import { MessageForm } from "./message-form";
 import { Fragment } from "@/generated/prisma";
 import { MessageLoading } from "./MessageLoading";
 import {
-    computeGenerationRefetchInterval,
+    computeStatusPollingInterval,
     deriveGenerationState,
+    shouldInvalidateMessagesForStatus,
 } from "./generation-state";
 
 interface Props {
@@ -24,16 +25,47 @@ export const MessagesContainer = ({
 }: Props) => {
     const bottomRef = useRef<HTMLDivElement>(null);
     const trpc = useTRPC();
+    const queryClient = useQueryClient();
     const lastAssistantMessageIdRef = useRef<string | null>(null);
+    const lastInvalidatedStatusIdRef = useRef<string | null>(null);
 
     const { data: messages } = useSuspenseQuery(trpc.messages.getMany.queryOptions({
         projectId: projectId,
-    }, {
-        refetchInterval: (query) => {
-            const data = query.state.data as Array<{ role: string; createdAt: Date | string }> | undefined;
-            return computeGenerationRefetchInterval({ messages: data });
-        },
     }));
+
+    const { isGenerating, isTimedOut } = deriveGenerationState({ messages });
+
+    const { data: latestStatus } = useQuery(
+        trpc.messages.getStatus.queryOptions(
+            { projectId },
+            {
+                enabled: isGenerating,
+                staleTime: 0,
+                refetchInterval: (query) =>
+                    computeStatusPollingInterval({
+                        isGenerating,
+                        latestStatus: query.state.data,
+                        messages,
+                    }),
+            }
+        )
+    );
+
+    useEffect(() => {
+        if (
+            shouldInvalidateMessagesForStatus({
+                latestStatus,
+                messages,
+                lastInvalidatedStatusId: lastInvalidatedStatusIdRef.current,
+            }) &&
+            latestStatus
+        ) {
+            lastInvalidatedStatusIdRef.current = latestStatus.id;
+            void queryClient.invalidateQueries(
+                trpc.messages.getMany.queryOptions({ projectId })
+            );
+        }
+    }, [latestStatus, messages, projectId, queryClient, trpc.messages.getMany]);
 
     useEffect(() => {
         const lastAssitantMessage = messages.findLast(
@@ -49,8 +81,6 @@ export const MessagesContainer = ({
         }
 
     }, [messages, setActiveFragment]);
-
-    const { isGenerating, isTimedOut } = deriveGenerationState({ messages });
 
     useEffect(() => {
         bottomRef.current?.scrollIntoView();

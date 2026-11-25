@@ -9,7 +9,72 @@ import { classifyInngestDispatchError } from "@/lib/inngest-errors";
 import { logger } from "@/lib/logger";
 
 
+export interface LatestMessageStatus {
+  id: string;
+  role: "USER" | "ASSISTANT";
+  type: "RESULT" | "ERROR";
+  createdAt: Date;
+}
+
+export interface MessageStatusDbClient {
+  message: {
+    findFirst: (args: {
+      where: {
+        projectId: string;
+        project: {
+          userId: string;
+        };
+      };
+      orderBy: Array<{ updatedAt: "desc" } | { createdAt: "desc" }>;
+      select: {
+        id: true;
+        role: true;
+        type: true;
+        createdAt: true;
+      };
+    }) => Promise<LatestMessageStatus | null>;
+  };
+}
+
+/**
+ * Fetches only the minimal scalar fields of the latest message for a project
+ * owned by `userId`, avoiding any Fragment/files JSON retrieval.
+ */
+export async function getLatestMessageStatus(
+  db: MessageStatusDbClient,
+  { projectId, userId }: { projectId: string; userId: string }
+): Promise<LatestMessageStatus | null> {
+  return await db.message.findFirst({
+    where: {
+      projectId,
+      project: {
+        userId,
+      },
+    },
+    orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
+    select: {
+      id: true,
+      role: true,
+      type: true,
+      createdAt: true,
+    },
+  });
+}
+
 export const messagesRouter = createTRPCRouter({
+  getStatus: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1, { message: "Project ID is required" }),
+      })
+    )
+    .query(async ({ input, ctx }) => {
+      return await getLatestMessageStatus(prisma, {
+        projectId: input.projectId,
+        userId: ctx.auth.userId,
+      });
+    }),
+
   getMany: protectedProcedure
      .input(
       z.object({
