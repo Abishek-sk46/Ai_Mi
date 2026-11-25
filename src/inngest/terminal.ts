@@ -4,6 +4,13 @@ import {
   type CommandStartOpts,
   TimeoutError,
 } from "@e2b/code-interpreter";
+import {
+  classifyE2bError,
+  type E2bFailureCategory,
+  type E2bTelemetryContext,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 export const MAX_TERMINAL_OUTPUT_CHARS = 8_000;
 
@@ -45,6 +52,7 @@ export interface ExecuteTerminalToolParams {
   getSandbox: (sandboxId: string) => Promise<TerminalSandbox>;
   step?: TerminalStepLike;
   options?: RunTerminalCommandOptions;
+  telemetry?: E2bTelemetryContext;
 }
 
 function truncateTail(
@@ -73,11 +81,11 @@ function formatErrorMessage(err: unknown): string {
   return String(err);
 }
 
-export async function runTerminalCommand(
+async function runTerminalCommandWithOutcome(
   sandbox: TerminalSandbox,
   command: string,
   options?: RunTerminalCommandOptions
-): Promise<TerminalCommandResult> {
+): Promise<{ result: TerminalCommandResult; failureCategory?: E2bFailureCategory }> {
   const maxOutputChars = options?.maxOutputChars ?? MAX_TERMINAL_OUTPUT_CHARS;
   const buffers = { stdout: "", stderr: "" };
 
@@ -96,24 +104,31 @@ export async function runTerminalCommand(
     const stderr = truncateTail(result.stderr || buffers.stderr, maxOutputChars);
 
     return {
-      ok: true,
-      exitCode: result.exitCode,
-      stdout: stdout.value,
-      stderr: stderr.value,
-      ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+      result: {
+        ok: true,
+        exitCode: result.exitCode,
+        stdout: stdout.value,
+        stderr: stderr.value,
+        ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+      },
     };
   } catch (err) {
+    const failureCategory = classifyE2bError(err, "execute");
+
     if (err instanceof CommandExitError) {
       const stdout = truncateTail(err.stdout || buffers.stdout, maxOutputChars);
       const stderr = truncateTail(err.stderr || buffers.stderr, maxOutputChars);
 
       return {
-        ok: false,
-        exitCode: err.exitCode,
-        stdout: stdout.value,
-        stderr: stderr.value,
-        error: err.error || err.message || `Command exited with code ${err.exitCode}`,
-        ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+        result: {
+          ok: false,
+          exitCode: err.exitCode,
+          stdout: stdout.value,
+          stderr: stderr.value,
+          error: err.error || err.message || `Command exited with code ${err.exitCode}`,
+          ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+        },
+        failureCategory,
       };
     }
 
@@ -127,24 +142,39 @@ export async function runTerminalCommand(
         : `Command timed out: ${detail}`;
 
       return {
-        ok: false,
-        exitCode: null,
-        stdout: stdout.value,
-        stderr: stderr.value,
-        error: errorMessage,
-        ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+        result: {
+          ok: false,
+          exitCode: null,
+          stdout: stdout.value,
+          stderr: stderr.value,
+          error: errorMessage,
+          ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+        },
+        failureCategory,
       };
     }
 
     return {
-      ok: false,
-      exitCode: null,
-      stdout: stdout.value,
-      stderr: stderr.value,
-      error: formatErrorMessage(err),
-      ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+      result: {
+        ok: false,
+        exitCode: null,
+        stdout: stdout.value,
+        stderr: stderr.value,
+        error: formatErrorMessage(err),
+        ...(stdout.truncated || stderr.truncated ? { truncated: true } : {}),
+      },
+      failureCategory,
     };
   }
+}
+
+export async function runTerminalCommand(
+  sandbox: TerminalSandbox,
+  command: string,
+  options?: RunTerminalCommandOptions
+): Promise<TerminalCommandResult> {
+  const { result } = await runTerminalCommandWithOutcome(sandbox, command, options);
+  return result;
 }
 
 export async function executeTerminalTool({
@@ -153,12 +183,30 @@ export async function executeTerminalTool({
   getSandbox,
   step,
   options,
+  telemetry,
 }: ExecuteTerminalToolParams): Promise<TerminalCommandResult> {
   const run = async (): Promise<TerminalCommandResult> => {
+    const totalStart = performance.now();
+    const connectStart = performance.now();
+    let sandbox: TerminalSandbox;
     try {
-      const sandbox = await getSandbox(sandboxId);
-      return await runTerminalCommand(sandbox, command, options);
+      sandbox = await getSandbox(sandboxId);
     } catch (err) {
+      const connectDurationMs = measureDurationMs(connectStart);
+      const totalDurationMs = measureDurationMs(totalStart);
+      logE2bExecution({
+        ...telemetry,
+        sandboxId,
+        operation: "terminal",
+        ok: false,
+        exitCode: null,
+        stdoutLength: 0,
+        stderrLength: 0,
+        connectDurationMs,
+        executionDurationMs: 0,
+        totalDurationMs,
+        failureCategory: classifyE2bError(err, "connect"),
+      });
       return {
         ok: false,
         exitCode: null,
@@ -167,6 +215,33 @@ export async function executeTerminalTool({
         error: formatErrorMessage(err),
       };
     }
+    const connectDurationMs = measureDurationMs(connectStart);
+
+    const execStart = performance.now();
+    const { result, failureCategory } = await runTerminalCommandWithOutcome(
+      sandbox,
+      command,
+      options
+    );
+    const executionDurationMs = measureDurationMs(execStart);
+    const totalDurationMs = measureDurationMs(totalStart);
+
+    logE2bExecution({
+      ...telemetry,
+      sandboxId,
+      operation: "terminal",
+      ok: result.ok,
+      ...(result.exitCode !== null ? { exitCode: result.exitCode } : {}),
+      stdoutLength: result.stdout.length,
+      stderrLength: result.stderr.length,
+      ...(result.truncated !== undefined ? { truncated: result.truncated } : {}),
+      connectDurationMs,
+      executionDurationMs,
+      totalDurationMs,
+      ...(failureCategory ? { failureCategory } : {}),
+    });
+
+    return result;
   };
 
   return step ? await step.run("terminal", run) : await run();

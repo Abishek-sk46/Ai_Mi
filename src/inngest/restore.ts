@@ -5,6 +5,13 @@ import {
   validateAndNormalizeFilePath,
 } from "./files";
 import type { TerminalCommandResult } from "./terminal";
+import {
+  classifyE2bError,
+  type E2bFailureCategory,
+  type E2bTelemetryContext,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 export const RESTORE_BATCH_SIZE = 25;
 
@@ -103,6 +110,7 @@ export interface ExecuteRestoreProjectFilesParams {
   getSandbox: (sandboxId: string) => Promise<RestoreSandbox>;
   step?: RestoreStepLike;
   batchSize?: number;
+  telemetry?: E2bTelemetryContext;
 }
 
 export interface GenerationOutcomeInput {
@@ -242,18 +250,20 @@ export async function loadProjectFileSnapshot(
  * Fails closed: if any entry is invalid or any batch fails, subsequent batches
  * are not executed and `ok: false` is returned.
  */
-export async function restoreFilesToSandbox(
+async function restoreFilesToSandboxWithOutcome(
   sandbox: RestoreSandbox,
   files: Record<string, string>,
   batchSize = RESTORE_BATCH_SIZE
-): Promise<RestoreFilesResult> {
+): Promise<{ result: RestoreFilesResult; failureCategory?: E2bFailureCategory }> {
   const rawEntries = Object.entries(files);
   if (rawEntries.length === 0) {
     return {
-      ok: true,
-      restoredFiles: [],
-      failedFiles: [],
-      batchesExecuted: 0,
+      result: {
+        ok: true,
+        restoredFiles: [],
+        failedFiles: [],
+        batchesExecuted: 0,
+      },
     };
   }
 
@@ -279,11 +289,14 @@ export async function restoreFilesToSandbox(
 
   if (invalidFiles.length > 0) {
     return {
-      ok: false,
-      restoredFiles: [],
-      failedFiles: invalidFiles,
-      batchesExecuted: 0,
-      error: `Refused to restore snapshot containing ${invalidFiles.length} invalid file entries.`,
+      result: {
+        ok: false,
+        restoredFiles: [],
+        failedFiles: invalidFiles,
+        batchesExecuted: 0,
+        error: `Refused to restore snapshot containing ${invalidFiles.length} invalid file entries.`,
+      },
+      failureCategory: "unexpected",
     };
   }
 
@@ -314,21 +327,39 @@ export async function restoreFilesToSandbox(
       }
 
       return {
-        ok: false,
-        restoredFiles,
-        failedFiles,
-        batchesExecuted,
-        error: `Failed to restore project files (batch ${batchesExecuted + 1}): ${errorMessage}`,
+        result: {
+          ok: false,
+          restoredFiles,
+          failedFiles,
+          batchesExecuted,
+          error: `Failed to restore project files (batch ${batchesExecuted + 1}): ${errorMessage}`,
+        },
+        failureCategory: classifyE2bError(err, "execute"),
       };
     }
   }
 
   return {
-    ok: true,
-    restoredFiles,
-    failedFiles: [],
-    batchesExecuted,
+    result: {
+      ok: true,
+      restoredFiles,
+      failedFiles: [],
+      batchesExecuted,
+    },
   };
+}
+
+export async function restoreFilesToSandbox(
+  sandbox: RestoreSandbox,
+  files: Record<string, string>,
+  batchSize = RESTORE_BATCH_SIZE
+): Promise<RestoreFilesResult> {
+  const { result } = await restoreFilesToSandboxWithOutcome(
+    sandbox,
+    files,
+    batchSize
+  );
+  return result;
 }
 
 /**
@@ -346,6 +377,7 @@ export async function executeRestoreProjectFiles({
   getSandbox,
   step,
   batchSize = RESTORE_BATCH_SIZE,
+  telemetry,
 }: ExecuteRestoreProjectFilesParams): Promise<RestoreFilesResult> {
   const filePaths = Object.keys(files);
   if (filePaths.length === 0) {
@@ -358,10 +390,27 @@ export async function executeRestoreProjectFiles({
   }
 
   const execute = async (): Promise<RestoreFilesResult> => {
+    const totalStart = performance.now();
+    const connectStart = performance.now();
+    let sandbox: RestoreSandbox;
     try {
-      const sandbox = await getSandbox(sandboxId);
-      return await restoreFilesToSandbox(sandbox, files, batchSize);
+      sandbox = await getSandbox(sandboxId);
     } catch (err) {
+      const connectDurationMs = measureDurationMs(connectStart);
+      const totalDurationMs = measureDurationMs(totalStart);
+      logE2bExecution({
+        ...telemetry,
+        sandboxId,
+        operation: "restore-previous-files",
+        ok: false,
+        restoredCount: 0,
+        failedCount: filePaths.length,
+        batchesExecuted: 0,
+        connectDurationMs,
+        executionDurationMs: 0,
+        totalDurationMs,
+        failureCategory: classifyE2bError(err, "connect"),
+      });
       const errorMessage = formatErrorMessage(err);
       return {
         ok: false,
@@ -377,6 +426,32 @@ export async function executeRestoreProjectFiles({
         error: `Sandbox connection failed during restoration: ${errorMessage}`,
       };
     }
+    const connectDurationMs = measureDurationMs(connectStart);
+
+    const execStart = performance.now();
+    const { result, failureCategory } = await restoreFilesToSandboxWithOutcome(
+      sandbox,
+      files,
+      batchSize
+    );
+    const executionDurationMs = measureDurationMs(execStart);
+    const totalDurationMs = measureDurationMs(totalStart);
+
+    logE2bExecution({
+      ...telemetry,
+      sandboxId,
+      operation: "restore-previous-files",
+      ok: result.ok,
+      restoredCount: result.restoredFiles.length,
+      failedCount: result.failedFiles.length,
+      batchesExecuted: result.batchesExecuted,
+      connectDurationMs,
+      executionDurationMs,
+      totalDurationMs,
+      ...(failureCategory ? { failureCategory } : {}),
+    });
+
+    return result;
   };
 
   return step ? await step.run("restore-previous-files", execute) : await execute();

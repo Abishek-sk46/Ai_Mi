@@ -5,6 +5,13 @@ import {
   NotFoundError,
   TimeoutError,
 } from "@e2b/code-interpreter";
+import {
+  classifyE2bError,
+  type E2bFailureCategory,
+  type E2bTelemetryContext,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 const PROTECTED_FILENAMES = new Set([
   "package.json",
@@ -63,6 +70,7 @@ export interface ExecuteCreateOrUpdateFilesToolParams {
   getSandbox: (sandboxId: string) => Promise<FilesSandbox>;
   network?: FilesNetworkLike;
   step?: FilesStepLike;
+  telemetry?: E2bTelemetryContext;
 }
 
 export type PathValidationResult =
@@ -215,17 +223,22 @@ function isFatalSandboxError(err: unknown): boolean {
  * writes each file independently to the sandbox, and returns a structured
  * delta + per-file success/failure report without mutating caller inputs.
  */
-export async function runCreateOrUpdateFiles(
+async function runCreateOrUpdateFilesWithOutcome(
   sandbox: FilesSandbox,
   files: readonly FileWriteInput[]
-): Promise<CreateOrUpdateFilesStepResult> {
+): Promise<{
+  result: CreateOrUpdateFilesStepResult;
+  failureCategory?: E2bFailureCategory;
+}> {
   if (!Array.isArray(files) || files.length === 0) {
     return {
-      ok: false,
-      writtenFiles: [],
-      failedFiles: [],
-      delta: {},
-      error: "No files provided to create or update.",
+      result: {
+        ok: false,
+        writtenFiles: [],
+        failedFiles: [],
+        delta: {},
+        error: "No files provided to create or update.",
+      },
     };
   }
 
@@ -233,6 +246,7 @@ export async function runCreateOrUpdateFiles(
   const writtenFiles: string[] = [];
   const writtenSet = new Set<string>();
   const failedFiles: FailedFileEntry[] = [];
+  let failureCategory: E2bFailureCategory | undefined;
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -254,6 +268,9 @@ export async function runCreateOrUpdateFiles(
         writtenFiles.push(targetPath);
       }
     } catch (err) {
+      if (!failureCategory) {
+        failureCategory = classifyE2bError(err, "execute");
+      }
       const errorMessage = formatErrorMessage(err);
       failedFiles.push({ path: targetPath, error: errorMessage });
 
@@ -279,20 +296,33 @@ export async function runCreateOrUpdateFiles(
         : `Failed to write ${failedFiles.length} of ${files.length} files.`;
 
     return {
-      ok: false,
-      writtenFiles,
-      failedFiles,
-      delta,
-      error: errorSummary,
+      result: {
+        ok: false,
+        writtenFiles,
+        failedFiles,
+        delta,
+        error: errorSummary,
+      },
+      failureCategory: failureCategory ?? "unexpected",
     };
   }
 
   return {
-    ok: true,
-    writtenFiles,
-    failedFiles: [],
-    delta,
+    result: {
+      ok: true,
+      writtenFiles,
+      failedFiles: [],
+      delta,
+    },
   };
+}
+
+export async function runCreateOrUpdateFiles(
+  sandbox: FilesSandbox,
+  files: readonly FileWriteInput[]
+): Promise<CreateOrUpdateFilesStepResult> {
+  const { result } = await runCreateOrUpdateFilesWithOutcome(sandbox, files);
+  return result;
 }
 
 /**
@@ -308,6 +338,7 @@ export async function executeCreateOrUpdateFilesTool({
   getSandbox,
   network,
   step,
+  telemetry,
 }: ExecuteCreateOrUpdateFilesToolParams): Promise<CreateOrUpdateFilesToolResult> {
   if (!Array.isArray(files) || files.length === 0) {
     return {
@@ -319,10 +350,27 @@ export async function executeCreateOrUpdateFilesTool({
   }
 
   const execute = async (): Promise<CreateOrUpdateFilesStepResult> => {
+    const totalStart = performance.now();
+    const connectStart = performance.now();
+    let sandbox: FilesSandbox;
     try {
-      const sandbox = await getSandbox(sandboxId);
-      return await runCreateOrUpdateFiles(sandbox, files);
+      sandbox = await getSandbox(sandboxId);
     } catch (err) {
+      const connectDurationMs = measureDurationMs(connectStart);
+      const totalDurationMs = measureDurationMs(totalStart);
+      logE2bExecution({
+        ...telemetry,
+        sandboxId,
+        operation: "CreateOrUpdateFiles",
+        ok: false,
+        requestedCount: files.length,
+        succeededCount: 0,
+        failedCount: files.length,
+        connectDurationMs,
+        executionDurationMs: 0,
+        totalDurationMs,
+        failureCategory: classifyE2bError(err, "connect"),
+      });
       const errorMessage = formatErrorMessage(err);
       return {
         ok: false,
@@ -335,6 +383,31 @@ export async function executeCreateOrUpdateFilesTool({
         error: `Sandbox connection failed: ${errorMessage}`,
       };
     }
+    const connectDurationMs = measureDurationMs(connectStart);
+
+    const execStart = performance.now();
+    const { result, failureCategory } = await runCreateOrUpdateFilesWithOutcome(
+      sandbox,
+      files
+    );
+    const executionDurationMs = measureDurationMs(execStart);
+    const totalDurationMs = measureDurationMs(totalStart);
+
+    logE2bExecution({
+      ...telemetry,
+      sandboxId,
+      operation: "CreateOrUpdateFiles",
+      ok: result.ok,
+      requestedCount: files.length,
+      succeededCount: result.writtenFiles.length,
+      failedCount: result.failedFiles.length,
+      connectDurationMs,
+      executionDurationMs,
+      totalDurationMs,
+      ...(failureCategory ? { failureCategory } : {}),
+    });
+
+    return result;
   };
 
   const stepResult = step

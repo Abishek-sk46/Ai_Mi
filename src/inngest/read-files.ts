@@ -3,6 +3,13 @@ import {
   NotFoundError,
   TimeoutError,
 } from "@e2b/code-interpreter";
+import {
+  classifyE2bError,
+  type E2bFailureCategory,
+  type E2bTelemetryContext,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 export interface ReadFileEntry {
   path: string;
@@ -39,6 +46,7 @@ export interface ExecuteReadFilesToolParams {
   sandboxId: string;
   getSandbox: (sandboxId: string) => Promise<ReadFilesSandbox>;
   step?: ReadFilesStepLike;
+  telemetry?: E2bTelemetryContext;
 }
 
 export type ReadPathValidationResult =
@@ -155,16 +163,18 @@ export function isSandboxUnavailableError(err: unknown): boolean {
  * sandbox, preserves successful reads on partial failures, and returns
  * structured normalized results.
  */
-export async function runReadFiles(
+async function runReadFilesWithOutcome(
   sandbox: ReadFilesSandbox,
   filePaths: readonly string[]
-): Promise<ReadFilesToolResult> {
+): Promise<{ result: ReadFilesToolResult; failureCategory?: E2bFailureCategory }> {
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
     return {
-      ok: false,
-      files: [],
-      failedFiles: [],
-      error: "No file paths provided to read.",
+      result: {
+        ok: false,
+        files: [],
+        failedFiles: [],
+        error: "No file paths provided to read.",
+      },
     };
   }
 
@@ -172,6 +182,7 @@ export async function runReadFiles(
   const failedFiles: FailedReadEntry[] = [];
   const seenPaths = new Set<string>();
   let fatalSandboxErrorMessage: string | null = null;
+  let failureCategory: E2bFailureCategory | undefined;
 
   for (let i = 0; i < filePaths.length; i++) {
     const rawPath = filePaths[i];
@@ -192,6 +203,9 @@ export async function runReadFiles(
       const content = await sandbox.files.read(targetPath);
       readFiles.push({ path: targetPath, content });
     } catch (err) {
+      if (!failureCategory) {
+        failureCategory = classifyE2bError(err, "execute");
+      }
       const errorMessage = formatErrorMessage(err);
       failedFiles.push({ path: targetPath, error: errorMessage });
 
@@ -218,10 +232,13 @@ export async function runReadFiles(
   // for diagnostics).
   if (fatalSandboxErrorMessage !== null) {
     return {
-      ok: false,
-      files: readFiles,
-      failedFiles,
-      error: `Sandbox unavailable while reading files: ${fatalSandboxErrorMessage}`,
+      result: {
+        ok: false,
+        files: readFiles,
+        failedFiles,
+        error: `Sandbox unavailable while reading files: ${fatalSandboxErrorMessage}`,
+      },
+      failureCategory: failureCategory ?? "unexpected",
     };
   }
 
@@ -230,9 +247,11 @@ export async function runReadFiles(
   // individual failures in failedFiles.
   if (readFiles.length > 0) {
     return {
-      ok: true,
-      files: readFiles,
-      failedFiles,
+      result: {
+        ok: true,
+        files: readFiles,
+        failedFiles,
+      },
     };
   }
 
@@ -242,11 +261,22 @@ export async function runReadFiles(
       : `Failed to read all ${failedFiles.length} requested files.`;
 
   return {
-    ok: false,
-    files: [],
-    failedFiles,
-    error: errorSummary,
+    result: {
+      ok: false,
+      files: [],
+      failedFiles,
+      error: errorSummary,
+    },
+    failureCategory: failureCategory ?? "unexpected",
   };
+}
+
+export async function runReadFiles(
+  sandbox: ReadFilesSandbox,
+  filePaths: readonly string[]
+): Promise<ReadFilesToolResult> {
+  const { result } = await runReadFilesWithOutcome(sandbox, filePaths);
+  return result;
 }
 
 /**
@@ -260,6 +290,7 @@ export async function executeReadFilesTool({
   sandboxId,
   getSandbox,
   step,
+  telemetry,
 }: ExecuteReadFilesToolParams): Promise<ReadFilesToolResult> {
   if (!Array.isArray(files) || files.length === 0) {
     return {
@@ -271,10 +302,27 @@ export async function executeReadFilesTool({
   }
 
   const execute = async (): Promise<ReadFilesToolResult> => {
+    const totalStart = performance.now();
+    const connectStart = performance.now();
+    let sandbox: ReadFilesSandbox;
     try {
-      const sandbox = await getSandbox(sandboxId);
-      return await runReadFiles(sandbox, files);
+      sandbox = await getSandbox(sandboxId);
     } catch (err) {
+      const connectDurationMs = measureDurationMs(connectStart);
+      const totalDurationMs = measureDurationMs(totalStart);
+      logE2bExecution({
+        ...telemetry,
+        sandboxId,
+        operation: "readFiles",
+        ok: false,
+        requestedCount: files.length,
+        succeededCount: 0,
+        failedCount: files.length,
+        connectDurationMs,
+        executionDurationMs: 0,
+        totalDurationMs,
+        failureCategory: classifyE2bError(err, "connect"),
+      });
       const errorMessage = formatErrorMessage(err);
       return {
         ok: false,
@@ -286,6 +334,31 @@ export async function executeReadFilesTool({
         error: `Sandbox connection failed: ${errorMessage}`,
       };
     }
+    const connectDurationMs = measureDurationMs(connectStart);
+
+    const execStart = performance.now();
+    const { result, failureCategory } = await runReadFilesWithOutcome(
+      sandbox,
+      files
+    );
+    const executionDurationMs = measureDurationMs(execStart);
+    const totalDurationMs = measureDurationMs(totalStart);
+
+    logE2bExecution({
+      ...telemetry,
+      sandboxId,
+      operation: "readFiles",
+      ok: result.ok,
+      requestedCount: files.length,
+      succeededCount: result.files.length,
+      failedCount: result.failedFiles.length,
+      connectDurationMs,
+      executionDurationMs,
+      totalDurationMs,
+      ...(failureCategory ? { failureCategory } : {}),
+    });
+
+    return result;
   };
 
   return step ? await step.run("readFiles", execute) : await execute();

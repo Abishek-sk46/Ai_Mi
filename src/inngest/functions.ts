@@ -39,6 +39,11 @@ import { logger } from "@/lib/logger";
 import { SANDBOX_TIMEOUT } from "./types";
 import { refundCreditForUserMessage } from "@/lib/usage";
 import { aggregateUsageFromAgentResults } from "./usage-metrics";
+import {
+  classifyE2bError,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 interface AgentState {
   summary: string;
@@ -80,10 +85,35 @@ export const codeAgentFunctions = inngest.createFunction(
       });
     }
 
+    const e2bTelemetry = {
+      projectId: event.data.projectId,
+      userId: event.data.userId ?? null,
+      userMessageId: event.data.userMessageId ?? null,
+    };
+
     const sandboxId = await step.run("get-sandbox-id", async () => {
-      const sandbox = await Sandbox.create("vibe-prg1");
-      await sandbox.setTimeout(SANDBOX_TIMEOUT);
-      return sandbox.sandboxId;
+      const start = performance.now();
+      try {
+        const sandbox = await Sandbox.create("vibe-prg1");
+        await sandbox.setTimeout(SANDBOX_TIMEOUT);
+        logE2bExecution({
+          ...e2bTelemetry,
+          sandboxId: sandbox.sandboxId,
+          operation: "get-sandbox-id",
+          ok: true,
+          durationMs: measureDurationMs(start),
+        });
+        return sandbox.sandboxId;
+      } catch (err) {
+        logE2bExecution({
+          ...e2bTelemetry,
+          operation: "get-sandbox-id",
+          ok: false,
+          durationMs: measureDurationMs(start),
+          failureCategory: classifyE2bError(err, "create"),
+        });
+        throw err;
+      }
     });
 
     const restoreResult = await executeRestoreProjectFiles({
@@ -91,6 +121,7 @@ export const codeAgentFunctions = inngest.createFunction(
       sandboxId,
       getSandbox,
       step,
+      telemetry: e2bTelemetry,
     });
 
     if (!restoreResult.ok) {
@@ -190,6 +221,7 @@ export const codeAgentFunctions = inngest.createFunction(
               sandboxId,
               getSandbox,
               step,
+              telemetry: e2bTelemetry,
             });
 
             if (network) {
@@ -225,6 +257,7 @@ export const codeAgentFunctions = inngest.createFunction(
               getSandbox,
               network,
               step,
+              telemetry: e2bTelemetry,
             });
 
             if (network) {
@@ -249,6 +282,7 @@ export const codeAgentFunctions = inngest.createFunction(
               sandboxId,
               getSandbox,
               step,
+              telemetry: e2bTelemetry,
             });
           },
         }),
@@ -322,7 +356,28 @@ export const codeAgentFunctions = inngest.createFunction(
     }
 
     const sandboxUrl = await step.run("get-sandbox-url", async () => {
-      return await resolveSandboxUrl(sandboxId, getSandbox);
+      const start = performance.now();
+      try {
+        const url = await resolveSandboxUrl(sandboxId, getSandbox);
+        logE2bExecution({
+          ...e2bTelemetry,
+          sandboxId,
+          operation: "get-sandbox-url",
+          ok: true,
+          durationMs: measureDurationMs(start),
+        });
+        return url;
+      } catch (err) {
+        logE2bExecution({
+          ...e2bTelemetry,
+          sandboxId,
+          operation: "get-sandbox-url",
+          ok: false,
+          durationMs: measureDurationMs(start),
+          failureCategory: classifyE2bError(err, "connect"),
+        });
+        throw err;
+      }
     });
 
     const fragmentTitleGenerator = createAgent({
