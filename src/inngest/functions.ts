@@ -38,6 +38,7 @@ import { prisma } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { SANDBOX_TIMEOUT } from "./types";
 import { refundCreditForUserMessage } from "@/lib/usage";
+import { aggregateUsageFromAgentResults } from "./usage-metrics";
 
 interface AgentState {
   summary: string;
@@ -301,6 +302,17 @@ export const codeAgentFunctions = inngest.createFunction(
         });
       });
 
+      await step.run("log-usage-metrics", async () => {
+        const usageMetrics = aggregateUsageFromAgentResults(result.state.results);
+        logger.info("code-agent", "AI generation token usage", {
+          projectId: event.data.projectId,
+          userId: event.data.userId ?? null,
+          userMessageId: event.data.userMessageId ?? null,
+          ...usageMetrics,
+        });
+        return usageMetrics;
+      });
+
       return {
         url: null,
         title: "Error",
@@ -331,29 +343,30 @@ export const codeAgentFunctions = inngest.createFunction(
       }),
     });
 
-    const fragmentTitleOutput = await fragmentTitleGenerator
+    const fragmentTitleResult = await fragmentTitleGenerator
       .run(result.state.data.summary)
-      .then((res) => res.output)
       .catch((err) => {
         logger.warn("code-agent", "Fragment title generation failed, using fallback", {
           projectId: event.data.projectId,
           userMessageId: event.data.userMessageId,
           error: err,
         });
-        return [];
+        return null;
       });
 
-    const responseOutput = await responseGenerator
+    const responseResult = await responseGenerator
       .run(result.state.data.summary)
-      .then((res) => res.output)
       .catch((err) => {
         logger.warn("code-agent", "Response generation failed, using fallback", {
           projectId: event.data.projectId,
           userMessageId: event.data.userMessageId,
           error: err,
         });
-        return [];
+        return null;
       });
+
+    const fragmentTitleOutput = fragmentTitleResult?.output ?? [];
+    const responseOutput = responseResult?.output ?? [];
 
     const title = extractAgentOutputText(fragmentTitleOutput, "Fragment");
     const content = extractAgentOutputText(responseOutput, "Response");
@@ -368,6 +381,21 @@ export const codeAgentFunctions = inngest.createFunction(
         files: result.state.data.files,
         prisma,
       });
+    });
+
+    await step.run("log-usage-metrics", async () => {
+      const usageMetrics = aggregateUsageFromAgentResults([
+        ...result.state.results,
+        fragmentTitleResult,
+        responseResult,
+      ]);
+      logger.info("code-agent", "AI generation token usage", {
+        projectId: event.data.projectId,
+        userId: event.data.userId ?? null,
+        userMessageId: event.data.userMessageId ?? null,
+        ...usageMetrics,
+      });
+      return usageMetrics;
     });
 
     return {
