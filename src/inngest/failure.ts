@@ -1,4 +1,5 @@
 import { refundCreditForUserMessage, RefundResult } from "@/lib/usage";
+import { logger } from "@/lib/logger";
 
 export interface FailureMessageResult {
   id?: string;
@@ -434,8 +435,10 @@ export async function loadPreviousConversationMessages({
   const trimmedId =
     typeof userMessageId === "string" ? userMessageId.trim() : "";
   if (!trimmedId) {
-    console.warn(
-      `[code-agent] loadPreviousConversationMessages: missing or empty userMessageId for project ${projectId}. Returning empty history to prevent cross-prompt context contamination.`
+    logger.warn(
+      "code-agent",
+      "loadPreviousConversationMessages: missing or empty userMessageId, returning empty history",
+      { projectId }
     );
     return [];
   }
@@ -446,8 +449,10 @@ export async function loadPreviousConversationMessages({
   });
 
   if (!currentPrompt) {
-    console.warn(
-      `[code-agent] loadPreviousConversationMessages: user message ${trimmedId} not found in project ${projectId}. Returning empty history to avoid guessing context.`
+    logger.warn(
+      "code-agent",
+      "loadPreviousConversationMessages: user message not found in project, returning empty history",
+      { projectId, userMessageId: trimmedId }
     );
     return [];
   }
@@ -510,10 +515,11 @@ export async function handleGenerationFailure({
   const originalWindowExpire = extractOriginalWindowExpire(event);
   const userId = extractUserIdFromFailureEvent(event);
   if (!projectId) {
-    console.warn(
-      "[code-agent] Could not extract projectId from failure event:",
-      event
-    );
+    logger.warn("code-agent", "Could not extract projectId from failure event", {
+      userMessageId,
+      userId,
+      reason: "missing_project_id",
+    });
     return {
       persisted: false,
       reason: "missing_project_id",
@@ -531,9 +537,10 @@ export async function handleGenerationFailure({
       });
 
       if (!targetUserMessage) {
-        console.warn(
-          `[code-agent] Targeted user message ${userMessageId} not found in project ${projectId}.`
-        );
+        logger.warn("code-agent", "Targeted user message not found in project", {
+          projectId,
+          userMessageId,
+        });
         return {
           persisted: false,
           reason: "target_message_not_found",
@@ -583,8 +590,13 @@ export async function handleGenerationFailure({
       if (candidateUserMessages.length === 1) {
         targetUserMessage = candidateUserMessages[0];
       } else if (candidateUserMessages.length > 1) {
-        console.warn(
-          `[code-agent] Ambiguous legacy failure event for project ${projectId}: found ${candidateUserMessages.length} candidate USER messages matching legacy criteria. Skipping failure attachment to prevent conversation corruption.`
+        logger.warn(
+          "code-agent",
+          "Ambiguous legacy failure event: multiple candidate USER messages found",
+          {
+            projectId,
+            candidateCount: candidateUserMessages.length,
+          }
         );
         return {
           persisted: false,
@@ -592,8 +604,10 @@ export async function handleGenerationFailure({
           projectId,
         };
       } else {
-        console.warn(
-          `[code-agent] No matching candidate USER message found for legacy failure event in project ${projectId}.`
+        logger.warn(
+          "code-agent",
+          "No matching candidate USER message found for legacy failure event",
+          { projectId }
         );
         return {
           persisted: false,
@@ -632,8 +646,15 @@ export async function handleGenerationFailure({
           // Error A after Prompt B, making the error appear to belong to Prompt B.
           // To preserve history integrity, do not insert an ambiguous message.
           // Preserve diagnostic information tied to the original userMessageId.
-          console.warn(
-            `[code-agent] Unorderable timestamp tie detected for project ${projectId}: prompt ${targetUserMessage.id} shares createdAt (${targetUserMessage.createdAt.toISOString()}) with subsequent prompt ${nextUserMessage.id}. Skipping conversation message insertion to prevent misattribution.`
+          logger.warn(
+            "code-agent",
+            "Unorderable timestamp tie detected between prompts, skipping message insertion",
+            {
+              projectId,
+              userMessageId: targetUserMessage.id,
+              nextUserMessageId: nextUserMessage.id,
+              createdAt: targetUserMessage.createdAt.toISOString(),
+            }
           );
           return {
             persisted: false,
@@ -816,11 +837,13 @@ export async function handleGenerationFailure({
     };
   } catch (err) {
     const errorString = err instanceof Error ? err.message : String(err);
-    console.error(
-      `[code-agent] Error persisting terminal failure message for project ${projectId}:`,
-      errorString,
-      error
-    );
+    logger.error("code-agent", "Error persisting terminal failure message", {
+      projectId,
+      userMessageId,
+      userId,
+      error: err,
+      originalError: error,
+    });
     return {
       persisted: false,
       reason: "prisma_error",

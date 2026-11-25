@@ -35,6 +35,7 @@ import { executeTerminalTool } from "./terminal";
 import { getSandbox, lastAssistantTextMessageContent } from "./utils";
 
 import { prisma } from "@/lib/db";
+import { logger } from "@/lib/logger";
 import { SANDBOX_TIMEOUT } from "./types";
 import { refundCreditForUserMessage } from "@/lib/usage";
 
@@ -70,10 +71,12 @@ export const codeAgentFunctions = inngest.createFunction(
     });
 
     if (previousSnapshot.invalidHistoricalEntries.length > 0) {
-      console.warn(
-        `[code-agent] Skipped ${previousSnapshot.invalidHistoricalEntries.length} invalid historical file entries for project ${event.data.projectId}:`,
-        previousSnapshot.invalidHistoricalEntries
-      );
+      logger.warn("code-agent", "Skipped invalid historical file entries", {
+        projectId: event.data.projectId,
+        userMessageId: event.data.userMessageId,
+        count: previousSnapshot.invalidHistoricalEntries.length,
+        invalidEntries: previousSnapshot.invalidHistoricalEntries,
+      });
     }
 
     const sandboxId = await step.run("get-sandbox-id", async () => {
@@ -90,11 +93,12 @@ export const codeAgentFunctions = inngest.createFunction(
     });
 
     if (!restoreResult.ok) {
-      console.error(
-        `[code-agent] Project file restoration failed for project ${event.data.projectId}:`,
-        restoreResult.error,
-        restoreResult.failedFiles
-      );
+      logger.error("code-agent", "Project file restoration failed", {
+        projectId: event.data.projectId,
+        userMessageId: event.data.userMessageId,
+        error: restoreResult.error,
+        failedFiles: restoreResult.failedFiles,
+      });
 
       await step.run("save-restore-error", async () => {
         return await prisma.message.create({
@@ -331,10 +335,11 @@ export const codeAgentFunctions = inngest.createFunction(
       .run(result.state.data.summary)
       .then((res) => res.output)
       .catch((err) => {
-        console.warn(
-          "[code-agent] Fragment title generation failed, using fallback:",
-          err
-        );
+        logger.warn("code-agent", "Fragment title generation failed, using fallback", {
+          projectId: event.data.projectId,
+          userMessageId: event.data.userMessageId,
+          error: err,
+        });
         return [];
       });
 
@@ -342,10 +347,11 @@ export const codeAgentFunctions = inngest.createFunction(
       .run(result.state.data.summary)
       .then((res) => res.output)
       .catch((err) => {
-        console.warn(
-          "[code-agent] Response generation failed, using fallback:",
-          err
-        );
+        logger.warn("code-agent", "Response generation failed, using fallback", {
+          projectId: event.data.projectId,
+          userMessageId: event.data.userMessageId,
+          error: err,
+        });
         return [];
       });
 

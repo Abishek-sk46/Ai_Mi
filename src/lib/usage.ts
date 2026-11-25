@@ -1,6 +1,7 @@
 import { RateLimiterPrisma } from "rate-limiter-flexible";
 import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db";
+import { logger } from "@/lib/logger";
 
 const FREE_POINTS = 10;
 const PRO_POINTS = 100;
@@ -144,9 +145,11 @@ export async function refundCreditForUserMessage({
 }): Promise<RefundResult> {
   // Policy C: If original window cannot be verified, refuse to decrement an arbitrary window
   if (!originalWindowExpire) {
-    console.warn(
-      `[usage] Skipping refund for message ${userMessageId}: missing or unverifiable originalWindowExpire.`
-    );
+    logger.warn("usage", "Skipping refund: missing or unverifiable originalWindowExpire", {
+      userId,
+      userMessageId,
+      reason: "window_unverifiable",
+    });
     return { refunded: false, reason: "window_unverifiable" };
   }
 
@@ -156,19 +159,22 @@ export async function refundCreditForUserMessage({
       : new Date(originalWindowExpire);
 
   if (isNaN(expectedExpire.getTime())) {
-    console.warn(
-      `[usage] Skipping refund for message ${userMessageId}: invalid originalWindowExpire (${String(
-        originalWindowExpire
-      )}).`
-    );
+    logger.warn("usage", "Skipping refund: invalid originalWindowExpire", {
+      userId,
+      userMessageId,
+      reason: "window_unverifiable",
+    });
     return { refunded: false, reason: "window_unverifiable" };
   }
 
   // If the original usage window has already expired in real time, do not decrement
   if (expectedExpire.getTime() <= Date.now()) {
-    console.warn(
-      `[usage] Skipping refund for message ${userMessageId}: original usage window has expired (${expectedExpire.toISOString()}).`
-    );
+    logger.warn("usage", "Skipping refund: original usage window has expired", {
+      userId,
+      userMessageId,
+      expectedExpire: expectedExpire.toISOString(),
+      reason: "window_expired",
+    });
     return { refunded: false, reason: "window_expired" };
   }
 
@@ -263,10 +269,11 @@ export async function refundCreditForUserMessage({
     }
 
     // Condition C: Unexpected database failure - MUST THROW so Inngest step.run() retries!
-    console.error(
-      `[usage] Unexpected error during refund transaction for user ${userId}, message ${userMessageId}:`,
-      err
-    );
+    logger.error("usage", "Unexpected error during refund transaction", {
+      userId,
+      userMessageId,
+      error: err,
+    });
     throw err;
   }
 }

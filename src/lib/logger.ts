@@ -4,9 +4,9 @@
  *
  * Guarantees:
  * - One JSON object per log line
- * - Consistent fields: timestamp, level, source, message
- * - Safe handling of Error instances and circular object references
- * - Automatic redaction of sensitive credentials, prompts, and tokens
+ * - Consistent fields: timestamp, level, source, message (protected against metadata collisions)
+ * - Safe handling of Error instances, BigInt values, and circular object references
+ * - Automatic redaction of sensitive keys and secret patterns in error messages
  * - Dependency-free implementation using native platform primitives
  */
 
@@ -15,6 +15,8 @@ export type LogLevel = "info" | "warn" | "error";
 export interface LogMeta {
   [key: string]: unknown;
 }
+
+const MAX_ERROR_MESSAGE_LENGTH = 500;
 
 const SENSITIVE_KEYS = new Set([
   "password",
@@ -42,27 +44,73 @@ function isSensitiveKey(key: string): boolean {
   );
 }
 
-export function sanitizeValue(value: unknown, seen = new WeakSet()): unknown {
+/**
+ * Scrubs credentials, connection-string passwords, bearer tokens, and common API key
+ * patterns from error message strings while preserving useful diagnostic context.
+ */
+export function sanitizeErrorMessage(rawMessage: string): string {
+  if (!rawMessage) {
+    return "";
+  }
+
+  let sanitized = rawMessage
+    // Scrub credentials in URLs / connection strings (e.g. postgresql://user:pass@host)
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@\s]+):([^@\s]+)@/g, "$1[REDACTED]@")
+    // Scrub Bearer tokens
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+    // Scrub OpenAI / Stripe / Clerk / E2B style key prefixes
+    .replace(/\b(?:sk|pk|rk)_(?:live|test|proj)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-[REDACTED]")
+    .replace(/\be2b_[A-Za-z0-9_-]{8,}\b/g, "e2b_[REDACTED]")
+    // Scrub inline key=value or key: value secrets
+    .replace(
+      /\b(password|passwd|pwd|token|secret|api_?key|authorization|cookie)\s*[:=]\s*(['"]?)[^\s,'";]+\2/gi,
+      "$1=[REDACTED]"
+    );
+
+  if (sanitized.length > MAX_ERROR_MESSAGE_LENGTH) {
+    sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_LENGTH)}...[truncated]`;
+  }
+
+  return sanitized;
+}
+
+export function sanitizeValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) {
     return value;
+  }
+
+  if (typeof value === "bigint") {
+    return value.toString();
   }
 
   if (value instanceof Error) {
     const errorObj: Record<string, unknown> = {
       name: value.name,
-      message: value.message,
+      message: sanitizeErrorMessage(value.message),
     };
-    if ("code" in value && (value as { code?: unknown }).code) {
-      errorObj.code = (value as { code?: unknown }).code;
+    const errorWithMeta = value as Error & {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+    };
+    if (errorWithMeta.code !== undefined) {
+      errorObj.code = sanitizeValue(errorWithMeta.code, seen);
+    }
+    if (typeof errorWithMeta.status === "number") {
+      errorObj.status = errorWithMeta.status;
+    }
+    if (typeof errorWithMeta.statusCode === "number") {
+      errorObj.statusCode = errorWithMeta.statusCode;
     }
     return errorObj;
   }
 
   if (typeof value === "object") {
-    if (seen.has(value as object)) {
+    if (seen.has(value)) {
       return "[Circular]";
     }
-    seen.add(value as object);
+    seen.add(value);
 
     if (Array.isArray(value)) {
       return value.map((item) => sanitizeValue(item, seen));
@@ -88,19 +136,19 @@ export function formatLogRecord(
   message: string,
   meta?: LogMeta
 ): Record<string, unknown> {
-  const base: Record<string, unknown> = {
+  const sanitizedMeta =
+    meta && typeof meta === "object"
+      ? (sanitizeValue(meta) as Record<string, unknown>)
+      : {};
+
+  // Place required base fields last so metadata can never overwrite them
+  return {
+    ...sanitizedMeta,
     timestamp: new Date().toISOString(),
     level,
     source,
-    message,
+    message: sanitizeErrorMessage(message),
   };
-
-  if (meta && typeof meta === "object") {
-    const sanitized = sanitizeValue(meta) as Record<string, unknown>;
-    Object.assign(base, sanitized);
-  }
-
-  return base;
 }
 
 export function safeStringify(record: unknown): string {

@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatLogRecord, logger, safeStringify, sanitizeValue } from "./logger";
+import {
+  formatLogRecord,
+  logger,
+  safeStringify,
+  sanitizeErrorMessage,
+  sanitizeValue,
+} from "./logger";
 
-describe("TASK 10C: Zero-Dependency Structured Logger", () => {
+describe("TASK 10C.1: Hardened Structured Logger", () => {
   it("emits single-line JSON with standard fields to console.log for info", () => {
     const logs: string[] = [];
     const orig = console.log;
@@ -53,14 +59,65 @@ describe("TASK 10C: Zero-Dependency Structured Logger", () => {
     }
   });
 
-  it("safely serializes Error objects into structured { name, message, code }", () => {
-    const customErr = new Error("Connection timed out");
-    (customErr as unknown as { code: string }).code = "ETIMEDOUT";
+  it("protects required log fields from colliding metadata keys", () => {
+    const record = formatLogRecord("error", "auth-service", "Auth failed", {
+      timestamp: "1999-01-01T00:00:00.000Z",
+      level: "info",
+      source: "spoofed-source",
+      message: "spoofed-message",
+      requestId: "req_42",
+    });
 
-    const sanitized = sanitizeValue(customErr) as Record<string, unknown>;
+    assert.notEqual(record.timestamp, "1999-01-01T00:00:00.000Z");
+    assert.equal(record.level, "error");
+    assert.equal(record.source, "auth-service");
+    assert.equal(record.message, "Auth failed");
+    assert.equal(record.requestId, "req_42");
+  });
+
+  it("serializes BigInt values safely without breaking JSON output", () => {
+    const record = formatLogRecord("info", "db", "Row count", {
+      affectedRows: BigInt("9007199254740993"),
+      nested: { id: BigInt(42) },
+    });
+
+    const jsonStr = safeStringify(record);
+    const parsed = JSON.parse(jsonStr) as {
+      affectedRows: string;
+      nested: { id: string };
+    };
+    assert.equal(parsed.affectedRows, "9007199254740993");
+    assert.equal(parsed.nested.id, "42");
+  });
+
+  it("safely serializes Error objects and scrubs secrets from Error.message", () => {
+    const dbErr = new Error(
+      "connect failed for postgresql://admin:superSecretPass@db.neon.tech:5432/app"
+    );
+    (dbErr as Error & { code: string; statusCode: number }).code = "ECONNREFUSED";
+    (dbErr as Error & { statusCode: number }).statusCode = 503;
+
+    const sanitized = sanitizeValue(dbErr) as {
+      name: string;
+      message: string;
+      code: string;
+      statusCode: number;
+    };
     assert.equal(sanitized.name, "Error");
-    assert.equal(sanitized.message, "Connection timed out");
-    assert.equal(sanitized.code, "ETIMEDOUT");
+    assert.equal(sanitized.code, "ECONNREFUSED");
+    assert.equal(sanitized.statusCode, 503);
+    assert.ok(!sanitized.message.includes("superSecretPass"));
+    assert.ok(sanitized.message.includes("postgresql://[REDACTED]@db.neon.tech:5432/app"));
+
+    const apiErrMsg = sanitizeErrorMessage(
+      "Request failed with Bearer eyJhbGciOiJIUzI1NiJ9.abc and sk-proj1234567890abcdef and password=secret123"
+    );
+    assert.ok(!apiErrMsg.includes("eyJhbGciOiJIUzI1NiJ9"));
+    assert.ok(!apiErrMsg.includes("proj1234567890abcdef"));
+    assert.ok(!apiErrMsg.includes("secret123"));
+    assert.ok(apiErrMsg.includes("Bearer [REDACTED]"));
+    assert.ok(apiErrMsg.includes("sk-[REDACTED]"));
+    assert.ok(apiErrMsg.includes("password=[REDACTED]"));
   });
 
   it("handles circular object references gracefully as [Circular]", () => {
@@ -72,7 +129,9 @@ describe("TASK 10C: Zero-Dependency Structured Logger", () => {
     const jsonStr = safeStringify(record);
     assert.doesNotThrow(() => JSON.parse(jsonStr));
 
-    const parsed = JSON.parse(jsonStr);
+    const parsed = JSON.parse(jsonStr) as {
+      parent: { name: string; child: { parent: string } };
+    };
     assert.equal(parsed.parent.name, "parent");
     assert.equal(parsed.parent.child.parent, "[Circular]");
   });
@@ -90,7 +149,18 @@ describe("TASK 10C: Zero-Dependency Structured Logger", () => {
       },
     };
 
-    const sanitized = sanitizeValue(meta) as Record<string, any>;
+    const sanitized = sanitizeValue(meta) as {
+      userToken: string;
+      apiKey: string;
+      password: string;
+      value: string;
+      safeField: string;
+      nested: {
+        authorizationHeader: string;
+        prompt: string;
+      };
+    };
+
     assert.equal(sanitized.userToken, "[REDACTED]");
     assert.equal(sanitized.apiKey, "[REDACTED]");
     assert.equal(sanitized.password, "[REDACTED]");
