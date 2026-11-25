@@ -1098,11 +1098,11 @@ describe("TASK 06: Failure Handling & Lifecycle Reliability", () => {
       ]);
 
       let stepRunCalled = false;
-      let recordedStepId = "";
+      const recordedStepIds: string[] = [];
       const step = {
         run: async (id: string, fn: () => Promise<unknown>) => {
           stepRunCalled = true;
-          recordedStepId = id;
+          recordedStepIds.push(id);
           return await fn();
         },
       };
@@ -1126,7 +1126,8 @@ describe("TASK 06: Failure Handling & Lifecycle Reliability", () => {
 
       assert.equal(result.persisted, true);
       assert.equal(stepRunCalled, true);
-      assert.equal(recordedStepId, "save-terminal-failure");
+      assert.ok(recordedStepIds.includes("save-terminal-failure"));
+      assert.ok(recordedStepIds.includes("log-terminal-failure"));
       assert.equal(messages.length, 2);
     });
 
@@ -1495,6 +1496,131 @@ describe("TASK 06: Failure Handling & Lifecycle Reliability", () => {
         assistantMessage.fragments?.create?.title,
         "My E-Commerce Site"
       );
+    });
+  });
+
+  describe("TASK 10F.2: Terminal Failure Structured Logging", () => {
+    it("logs structured terminal failure via step.run('log-terminal-failure') with attribution, refund outcome, and sanitized error", async () => {
+      const errorLogs: string[] = [];
+      const origError = console.error;
+      console.error = (msg: string) => errorLogs.push(msg);
+
+      try {
+        const futureExpire = new Date(Date.now() + 60_000).toISOString();
+        const { prisma, messages } = createMockPrisma([
+          {
+            id: "msg-user-10f",
+            projectId: "proj-10f",
+            content: "Build a secret prompt app",
+            role: "USER",
+            type: "RESULT",
+            createdAt: new Date("2026-11-25T10:00:00.000Z"),
+          },
+        ]);
+
+        // Attach minimal usage mock so refundCreditForUserMessage runs
+        const usageRows = new Map<string, { key: string; points: number; expire: Date | null }>([
+          ["rlflx:user-10f", { key: "rlflx:user-10f", points: 1, expire: new Date(futureExpire) }],
+        ]);
+        const prismaWithUsage = {
+          ...prisma,
+          usage: {
+            findUnique: async ({ where }: { where: { key: string } }) =>
+              usageRows.get(where.key) ?? null,
+            create: async ({ data }: { data: { key: string; points: number; expire: Date | null } }) => {
+              usageRows.set(data.key, data);
+              return data;
+            },
+          },
+          $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+            const tx = {
+              usage: {
+                findUnique: async ({ where }: { where: { key: string } }) =>
+                  usageRows.get(where.key) ?? null,
+                create: async ({ data }: { data: { key: string; points: number; expire: Date | null } }) => {
+                  usageRows.set(data.key, data);
+                  return data;
+                },
+              },
+              $executeRaw: async () => {
+                const row = usageRows.get("rlflx:user-10f");
+                if (row && row.points > 0) {
+                  row.points -= 1;
+                  return 1;
+                }
+                return 0;
+              },
+            };
+            return await fn(tx);
+          },
+        };
+
+        const executedStepIds: string[] = [];
+        const step = {
+          run: async (id: string, fn: () => Promise<unknown>) => {
+            executedStepIds.push(id);
+            return await fn();
+          },
+        };
+
+        const rootCauseError = new Error(
+          "OpenAI call failed with Bearer sk_live_secret_token_999"
+        );
+
+        const result = await handleGenerationFailure({
+          event: {
+            data: {
+              event: {
+                data: {
+                  projectId: "proj-10f",
+                  userMessageId: "msg-user-10f",
+                  userId: "user-10f",
+                  originalWindowExpire: futureExpire,
+                  value: "Build a secret prompt app",
+                },
+              },
+            },
+          },
+          error: rootCauseError,
+          prisma: prismaWithUsage as never,
+          step,
+        });
+
+        // Persistence and refund behavior preserved
+        assert.equal(result.persisted, true);
+        assert.equal(result.refunded, true);
+        assert.equal(result.projectId, "proj-10f");
+        assert.ok(result.messageId);
+        assert.equal(messages.length, 2);
+
+        // Replay-safe Inngest step invoked
+        assert.ok(executedStepIds.includes("save-terminal-failure"));
+        assert.ok(executedStepIds.includes("refund-generation-credit"));
+        assert.ok(executedStepIds.includes("log-terminal-failure"));
+
+        // Structured terminal failure log emitted and sanitized
+        const terminalLogRaw = errorLogs.find((line) =>
+          line.includes("Generation workflow failed terminally")
+        );
+        assert.ok(terminalLogRaw, "Expected terminal failure log to be emitted");
+        const parsed = JSON.parse(terminalLogRaw) as Record<string, unknown>;
+        assert.equal(parsed.level, "error");
+        assert.equal(parsed.source, "code-agent");
+        assert.equal(parsed.message, "Generation workflow failed terminally");
+        assert.equal(parsed.projectId, "proj-10f");
+        assert.equal(parsed.userId, "user-10f");
+        assert.equal(parsed.userMessageId, "msg-user-10f");
+        assert.equal(parsed.messageId, result.messageId);
+        assert.equal(parsed.refunded, true);
+
+        const loggedErr = parsed.error as { name: string; message: string };
+        assert.equal(loggedErr.name, "Error");
+        assert.ok(!loggedErr.message.includes("sk_live_secret_token_999"));
+        assert.ok(loggedErr.message.includes("Bearer [REDACTED]"));
+        assert.ok(!terminalLogRaw.includes("Build a secret prompt app"));
+      } finally {
+        console.error = origError;
+      }
     });
   });
 });

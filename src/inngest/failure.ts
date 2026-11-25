@@ -800,6 +800,7 @@ export async function handleGenerationFailure({
 
     // Execute credit refund for the failed prompt
     let refundResult: RefundResult | null = null;
+    let resolvedOwnerUserId: string | null = userId ?? null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     if (targetUserMessage && (prisma as any).usage) {
       const ownerUserId =
@@ -810,6 +811,7 @@ export async function handleGenerationFailure({
             select: { userId: true },
           })
         )?.userId;
+      resolvedOwnerUserId = ownerUserId ?? null;
 
       if (ownerUserId) {
         const refundFn = async () =>
@@ -827,6 +829,25 @@ export async function handleGenerationFailure({
             )) as RefundResult)
           : await refundFn();
       }
+    }
+
+    const logTerminalFailureFn = async () => {
+      logger.error("code-agent", "Generation workflow failed terminally", {
+        projectId,
+        userId: resolvedOwnerUserId,
+        userMessageId: targetUserMessage?.id ?? userMessageId ?? null,
+        messageId: created?.id ?? null,
+        refunded: refundResult?.refunded ?? false,
+        ...(refundResult?.reason ? { refundReason: refundResult.reason } : {}),
+        error: error ?? null,
+      });
+      return true;
+    };
+
+    if (step) {
+      await step.run("log-terminal-failure", logTerminalFailureFn);
+    } else {
+      await logTerminalFailureFn();
     }
 
     return {
