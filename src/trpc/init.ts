@@ -2,6 +2,7 @@ import { auth } from '@clerk/nextjs/server';
 import { initTRPC, TRPCError } from '@trpc/server';
 import { cache } from 'react';
 import superjson from 'superjson';
+import { logger } from '@/lib/logger';
 
 export const createTRPCContext = cache(async () => {
   return { auth: await auth() };
@@ -28,7 +29,7 @@ export const TRPC_LOGGED_FLAG = "_loggedByTimingMiddleware";
  * Records procedure path, type (query/mutation), execution duration in milliseconds,
  * success/failure status, and error code where available.
  *
- * Emits exactly one structured JSON log record per procedure execution.
+ * Emits exactly one structured JSON log record per procedure execution via logger.
  * Never logs input parameters or prompts to preserve privacy and safety.
  */
 export const timingMiddleware = t.middleware(async ({ path, type, ctx, next }) => {
@@ -38,18 +39,13 @@ export const timingMiddleware = t.middleware(async ({ path, type, ctx, next }) =
   const userId = ctx.auth?.userId ?? undefined;
 
   if (result.ok) {
-    console.log(
-      JSON.stringify({
-        level: "info",
-        source: "trpc",
-        path,
-        type,
-        durationMs,
-        ok: true,
-        ...(userId ? { userId } : {}),
-        timestamp: new Date().toISOString(),
-      })
-    );
+    logger.info("trpc", "Procedure executed", {
+      path,
+      type,
+      durationMs,
+      ok: true,
+      ...(userId ? { userId } : {}),
+    });
   } else {
     // Tag the error object to avoid duplicate logging in the HTTP onError handler
     if (result.error && typeof result.error === "object") {
@@ -64,21 +60,15 @@ export const timingMiddleware = t.middleware(async ({ path, type, ctx, next }) =
       "TOO_MANY_REQUESTS",
     ].includes(result.error.code);
 
-    const logFn = isClientError ? console.warn : console.error;
-    logFn(
-      JSON.stringify({
-        level: isClientError ? "warn" : "error",
-        source: "trpc",
-        path,
-        type,
-        durationMs,
-        ok: false,
-        errorCode: result.error.code,
-        message: result.error.message,
-        ...(userId ? { userId } : {}),
-        timestamp: new Date().toISOString(),
-      })
-    );
+    const logFn = isClientError ? logger.warn : logger.error;
+    logFn("trpc", result.error.message || "Procedure failed", {
+      path,
+      type,
+      durationMs,
+      ok: false,
+      errorCode: result.error.code,
+      ...(userId ? { userId } : {}),
+    });
   }
 
   return result;

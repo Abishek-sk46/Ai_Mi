@@ -1,6 +1,7 @@
 import { fetchRequestHandler } from '@trpc/server/adapters/fetch';
 import { createTRPCContext, TRPC_LOGGED_FLAG } from '@/trpc/init';
 import { appRouter } from '@/trpc/routers/_app';
+import { logger } from '@/lib/logger';
 
 const handler = (req: Request) =>
   fetchRequestHandler({
@@ -18,17 +19,11 @@ const handler = (req: Request) =>
         return;
       }
 
-      console.error(
-        JSON.stringify({
-          level: "error",
-          source: "trpc-handler",
-          path: path ?? "<unknown>",
-          type: type ?? "<unknown>",
-          errorCode: error.code,
-          message: error.message,
-          timestamp: new Date().toISOString(),
-        })
-      );
+      logger.error("trpc-handler", error.message || "Unhandled tRPC request error", {
+        path: path ?? "<unknown>",
+        type: type ?? "<unknown>",
+        errorCode: error.code,
+      });
     },
   });
 

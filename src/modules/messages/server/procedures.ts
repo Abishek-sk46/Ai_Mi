@@ -6,6 +6,7 @@ import { inngest } from "@/inngest/client";
 import { TRPCError } from "@trpc/server";
 import { consumeCredits, refundCreditForUserMessage } from "@/lib/usage";
 import { classifyInngestDispatchError } from "@/lib/inngest-errors";
+import { logger } from "@/lib/logger";
 
 
 export const messagesRouter = createTRPCRouter({
@@ -104,20 +105,23 @@ export const messagesRouter = createTRPCRouter({
           },
         });
       } catch (dbErr) {
-        console.error(
-          `[messages.create] Failed to create message for user ${ctx.auth.userId}:`,
-          dbErr
-        );
+        logger.error("messages.create", "Failed to create message", {
+          userId: ctx.auth.userId,
+          projectId: input.projectId,
+          userMessageId,
+          error: dbErr,
+        });
         // Compensate credit synchronously:
         await refundCreditForUserMessage({
           userId: ctx.auth.userId,
           userMessageId,
           originalWindowExpire,
         }).catch((refundErr) => {
-          console.error(
-            `[messages.create] Compensation refund failed for message ${userMessageId}:`,
-            refundErr
-          );
+          logger.error("messages.create", "Compensation refund failed after DB error", {
+            userMessageId,
+            userId: ctx.auth.userId,
+            error: refundErr,
+          });
         });
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
@@ -140,19 +144,22 @@ export const messagesRouter = createTRPCRouter({
       } catch (dispatchErr) {
         const errorType = classifyInngestDispatchError(dispatchErr);
         if (errorType === "DEFINITE_REJECTION") {
-          console.error(
-            `[messages.create] Inngest definitely rejected event for message ${userMessageId}. Compensating credit.`,
-            dispatchErr
-          );
+          logger.error("messages.create", "Inngest definitely rejected event, compensating credit", {
+            userMessageId,
+            projectId: input.projectId,
+            userId: ctx.auth.userId,
+            error: dispatchErr,
+          });
           await refundCreditForUserMessage({
             userId: ctx.auth.userId,
             userMessageId,
             originalWindowExpire,
           }).catch((refundErr) => {
-            console.error(
-              `[messages.create] Compensation refund failed on dispatch rejection for message ${userMessageId}:`,
-              refundErr
-            );
+            logger.error("messages.create", "Compensation refund failed on dispatch rejection", {
+              userMessageId,
+              userId: ctx.auth.userId,
+              error: refundErr,
+            });
           });
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
@@ -162,10 +169,12 @@ export const messagesRouter = createTRPCRouter({
 
         // Ambiguous network error (timeout, 504, connection reset):
         // DO NOT refund at the API layer. The event may have been accepted.
-        console.error(
-          `[messages.create] Ambiguous Inngest dispatch error for message ${userMessageId}. Retaining credit to prevent double-refund vulnerability.`,
-          dispatchErr
-        );
+        logger.error("messages.create", "Ambiguous Inngest dispatch error, retaining credit", {
+          userMessageId,
+          projectId: input.projectId,
+          userId: ctx.auth.userId,
+          error: dispatchErr,
+        });
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message:
