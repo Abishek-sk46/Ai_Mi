@@ -51,6 +51,55 @@ interface AgentState {
   unresolvedFileErrors: Record<string, string>;
 }
 
+/**
+ * Runs independent startup operations concurrently: loading the historical
+ * project snapshot from PostgreSQL and provisioning the E2B sandbox.
+ */
+export async function runParallelStartup<TSnapshot, TSandboxId>({
+  loadPreviousFiles,
+  createSandbox,
+}: {
+  loadPreviousFiles: () => Promise<TSnapshot>;
+  createSandbox: () => Promise<TSandboxId>;
+}): Promise<{ previousSnapshot: TSnapshot; sandboxId: TSandboxId }> {
+  const [previousSnapshot, sandboxId] = await Promise.all([
+    loadPreviousFiles(),
+    createSandbox(),
+  ]);
+  return { previousSnapshot, sandboxId };
+}
+
+/**
+ * Runs independent completion operations concurrently: resolving the E2B
+ * preview URL and generating the fragment title and assistant response.
+ * Auxiliary LLM calls preserve their individual fallback behavior, while
+ * sandbox URL resolution remains fail-fast.
+ */
+export async function runParallelCompletion<
+  TUrl,
+  TTitleResult,
+  TResponseResult,
+>({
+  resolveUrl,
+  generateTitle,
+  generateResponse,
+}: {
+  resolveUrl: () => Promise<TUrl>;
+  generateTitle: () => Promise<TTitleResult>;
+  generateResponse: () => Promise<TResponseResult>;
+}): Promise<{
+  sandboxUrl: TUrl;
+  fragmentTitleResult: TTitleResult;
+  responseResult: TResponseResult;
+}> {
+  const [sandboxUrl, fragmentTitleResult, responseResult] = await Promise.all([
+    resolveUrl(),
+    generateTitle(),
+    generateResponse(),
+  ]);
+  return { sandboxUrl, fragmentTitleResult, responseResult };
+}
+
 export const codeAgentFunctions = inngest.createFunction(
   {
     id: "code-agent",
@@ -72,8 +121,42 @@ export const codeAgentFunctions = inngest.createFunction(
       asyncCtx.ctx = { step, event, ...args };
     }
 
-    const previousSnapshot = await step.run("get-previous-files", async () => {
-      return await loadProjectFileSnapshot(prisma, event.data.projectId);
+    const e2bTelemetry = {
+      projectId: event.data.projectId,
+      userId: event.data.userId ?? null,
+      userMessageId: event.data.userMessageId ?? null,
+    };
+
+    const { previousSnapshot, sandboxId } = await runParallelStartup({
+      loadPreviousFiles: () =>
+        step.run("get-previous-files", async () => {
+          return await loadProjectFileSnapshot(prisma, event.data.projectId);
+        }),
+      createSandbox: () =>
+        step.run("get-sandbox-id", async () => {
+          const start = performance.now();
+          try {
+            const sandbox = await Sandbox.create("vibe-prg1");
+            await sandbox.setTimeout(SANDBOX_TIMEOUT);
+            logE2bExecution({
+              ...e2bTelemetry,
+              sandboxId: sandbox.sandboxId,
+              operation: "get-sandbox-id",
+              ok: true,
+              durationMs: measureDurationMs(start),
+            });
+            return sandbox.sandboxId;
+          } catch (err) {
+            logE2bExecution({
+              ...e2bTelemetry,
+              operation: "get-sandbox-id",
+              ok: false,
+              durationMs: measureDurationMs(start),
+              failureCategory: classifyE2bError(err, "create"),
+            });
+            throw err;
+          }
+        }),
     });
 
     if (previousSnapshot.invalidHistoricalEntries.length > 0) {
@@ -84,37 +167,6 @@ export const codeAgentFunctions = inngest.createFunction(
         invalidEntries: previousSnapshot.invalidHistoricalEntries,
       });
     }
-
-    const e2bTelemetry = {
-      projectId: event.data.projectId,
-      userId: event.data.userId ?? null,
-      userMessageId: event.data.userMessageId ?? null,
-    };
-
-    const sandboxId = await step.run("get-sandbox-id", async () => {
-      const start = performance.now();
-      try {
-        const sandbox = await Sandbox.create("vibe-prg1");
-        await sandbox.setTimeout(SANDBOX_TIMEOUT);
-        logE2bExecution({
-          ...e2bTelemetry,
-          sandboxId: sandbox.sandboxId,
-          operation: "get-sandbox-id",
-          ok: true,
-          durationMs: measureDurationMs(start),
-        });
-        return sandbox.sandboxId;
-      } catch (err) {
-        logE2bExecution({
-          ...e2bTelemetry,
-          operation: "get-sandbox-id",
-          ok: false,
-          durationMs: measureDurationMs(start),
-          failureCategory: classifyE2bError(err, "create"),
-        });
-        throw err;
-      }
-    });
 
     const restoreResult = await executeRestoreProjectFiles({
       files: previousSnapshot.files,
@@ -355,31 +407,6 @@ export const codeAgentFunctions = inngest.createFunction(
       };
     }
 
-    const sandboxUrl = await step.run("get-sandbox-url", async () => {
-      const start = performance.now();
-      try {
-        const url = await resolveSandboxUrl(sandboxId, getSandbox);
-        logE2bExecution({
-          ...e2bTelemetry,
-          sandboxId,
-          operation: "get-sandbox-url",
-          ok: true,
-          durationMs: measureDurationMs(start),
-        });
-        return url;
-      } catch (err) {
-        logE2bExecution({
-          ...e2bTelemetry,
-          sandboxId,
-          operation: "get-sandbox-url",
-          ok: false,
-          durationMs: measureDurationMs(start),
-          failureCategory: classifyE2bError(err, "connect"),
-        });
-        throw err;
-      }
-    });
-
     const fragmentTitleGenerator = createAgent({
       name: "fragment-title-generator",
       description: "A fragment title generator",
@@ -398,26 +425,63 @@ export const codeAgentFunctions = inngest.createFunction(
       }),
     });
 
-    const fragmentTitleResult = await fragmentTitleGenerator
-      .run(result.state.data.summary)
-      .catch((err) => {
-        logger.warn("code-agent", "Fragment title generation failed, using fallback", {
-          projectId: event.data.projectId,
-          userMessageId: event.data.userMessageId,
-          error: err,
-        });
-        return null;
-      });
-
-    const responseResult = await responseGenerator
-      .run(result.state.data.summary)
-      .catch((err) => {
-        logger.warn("code-agent", "Response generation failed, using fallback", {
-          projectId: event.data.projectId,
-          userMessageId: event.data.userMessageId,
-          error: err,
-        });
-        return null;
+    const { sandboxUrl, fragmentTitleResult, responseResult } =
+      await runParallelCompletion({
+        resolveUrl: () =>
+          step.run("get-sandbox-url", async () => {
+            const start = performance.now();
+            try {
+              const url = await resolveSandboxUrl(sandboxId, getSandbox);
+              logE2bExecution({
+                ...e2bTelemetry,
+                sandboxId,
+                operation: "get-sandbox-url",
+                ok: true,
+                durationMs: measureDurationMs(start),
+              });
+              return url;
+            } catch (err) {
+              logE2bExecution({
+                ...e2bTelemetry,
+                sandboxId,
+                operation: "get-sandbox-url",
+                ok: false,
+                durationMs: measureDurationMs(start),
+                failureCategory: classifyE2bError(err, "connect"),
+              });
+              throw err;
+            }
+          }),
+        generateTitle: () =>
+          fragmentTitleGenerator
+            .run(result.state.data.summary)
+            .catch((err) => {
+              logger.warn(
+                "code-agent",
+                "Fragment title generation failed, using fallback",
+                {
+                  projectId: event.data.projectId,
+                  userMessageId: event.data.userMessageId,
+                  error: err,
+                }
+              );
+              return null;
+            }),
+        generateResponse: () =>
+          responseGenerator
+            .run(result.state.data.summary)
+            .catch((err) => {
+              logger.warn(
+                "code-agent",
+                "Response generation failed, using fallback",
+                {
+                  projectId: event.data.projectId,
+                  userMessageId: event.data.userMessageId,
+                  error: err,
+                }
+              );
+              return null;
+            }),
       });
 
     const fragmentTitleOutput = fragmentTitleResult?.output ?? [];
