@@ -1,208 +1,358 @@
 import z from "zod";
 import { Sandbox } from "@e2b/code-interpreter";
-import {  createAgent, createNetwork, createState, createTool, openai, Message, Tool } from "@inngest/agent-kit";
+import {
+  createAgent,
+  createNetwork,
+  createState,
+  createTool,
+  openai,
+  Message,
+  Tool,
+} from "@inngest/agent-kit";
 
 import { FRAGMENT_TITLE_PROMPT, PROMPT, RESPONSE_PROMPT } from "@/prompt";
 
 import { inngest } from "./client";
+import { getAsyncCtx } from "inngest/experimental";
+import {
+  extractAgentOutputText,
+  handleGenerationFailure,
+  loadPreviousConversationMessages,
+  resolveSandboxUrl,
+  saveGenerationResult,
+} from "./failure";
+import { executeCreateOrUpdateFilesTool } from "./files";
+import { executeReadFilesTool } from "./read-files";
+import {
+  buildAgentSystemPrompt,
+  executeRestoreProjectFiles,
+  loadProjectFileSnapshot,
+  reconcileFileWriteErrors,
+  reconcileTerminalRecovery,
+  shouldPersistFragment,
+} from "./restore";
+import { executeTerminalTool } from "./terminal";
 import { getSandbox, lastAssistantTextMessageContent } from "./utils";
 
 import { prisma } from "@/lib/db";
+import { logger } from "@/lib/logger";
 import { SANDBOX_TIMEOUT } from "./types";
-
+import { refundCreditForUserMessage } from "@/lib/usage";
+import { aggregateUsageFromAgentResults } from "./usage-metrics";
+import {
+  classifyE2bError,
+  logE2bExecution,
+  measureDurationMs,
+} from "./e2b-observability";
 
 interface AgentState {
-  summary : string;
-  files: { [path: string] : string};
-};
+  summary: string;
+  files: { [path: string]: string };
+  unresolvedFileErrors: Record<string, string>;
+}
+
+/**
+ * Runs independent startup operations concurrently: loading the historical
+ * project snapshot from PostgreSQL and provisioning the E2B sandbox.
+ */
+export async function runParallelStartup<TSnapshot, TSandboxId>({
+  loadPreviousFiles,
+  createSandbox,
+}: {
+  loadPreviousFiles: () => Promise<TSnapshot>;
+  createSandbox: () => Promise<TSandboxId>;
+}): Promise<{ previousSnapshot: TSnapshot; sandboxId: TSandboxId }> {
+  const [previousSnapshot, sandboxId] = await Promise.all([
+    loadPreviousFiles(),
+    createSandbox(),
+  ]);
+  return { previousSnapshot, sandboxId };
+}
+
+/**
+ * Runs independent completion operations concurrently: resolving the E2B
+ * preview URL and generating the fragment title and assistant response.
+ * Auxiliary LLM calls preserve their individual fallback behavior, while
+ * sandbox URL resolution remains fail-fast.
+ */
+export async function runParallelCompletion<
+  TUrl,
+  TTitleResult,
+  TResponseResult,
+>({
+  resolveUrl,
+  generateTitle,
+  generateResponse,
+}: {
+  resolveUrl: () => Promise<TUrl>;
+  generateTitle: () => Promise<TTitleResult>;
+  generateResponse: () => Promise<TResponseResult>;
+}): Promise<{
+  sandboxUrl: TUrl;
+  fragmentTitleResult: TTitleResult;
+  responseResult: TResponseResult;
+}> {
+  const [sandboxUrl, fragmentTitleResult, responseResult] = await Promise.all([
+    resolveUrl(),
+    generateTitle(),
+    generateResponse(),
+  ]);
+  return { sandboxUrl, fragmentTitleResult, responseResult };
+}
 
 export const codeAgentFunctions = inngest.createFunction(
-  { id: "code-agent" },
+  {
+    id: "code-agent",
+    concurrency: [{ key: "event.data.projectId", limit: 1 }],
+    onFailure: async ({ event, error, step }) => {
+      await handleGenerationFailure({
+        event,
+        error,
+        prisma,
+        step,
+      });
+    },
+  },
   { event: "code-agent/run" },
-  async ({ event, step }) => {
-    const sandboxId = await step.run("get-sandbox-id" , async () => {
-      const sandbox = await Sandbox.create("vibe-prg1");
-      await sandbox.setTimeout(SANDBOX_TIMEOUT);
-      return sandbox.sandboxId;
+  async ({ event, step, ...args }) => {
+    // Patch async context for @inngest/agent-kit v0.8.x compatibility
+    const asyncCtx = (await getAsyncCtx()) as unknown as (Record<string, unknown> & { ctx?: unknown }) | null;
+    if (asyncCtx && !asyncCtx.ctx) {
+      asyncCtx.ctx = { step, event, ...args };
+    }
+
+    const e2bTelemetry = {
+      projectId: event.data.projectId,
+      userId: event.data.userId ?? null,
+      userMessageId: event.data.userMessageId ?? null,
+    };
+
+    const { previousSnapshot, sandboxId } = await runParallelStartup({
+      loadPreviousFiles: () =>
+        step.run("get-previous-files", async () => {
+          return await loadProjectFileSnapshot(prisma, event.data.projectId);
+        }),
+      createSandbox: () =>
+        step.run("get-sandbox-id", async () => {
+          const start = performance.now();
+          try {
+            const sandbox = await Sandbox.create("vibe-prg1");
+            await sandbox.setTimeout(SANDBOX_TIMEOUT);
+            logE2bExecution({
+              ...e2bTelemetry,
+              sandboxId: sandbox.sandboxId,
+              operation: "get-sandbox-id",
+              ok: true,
+              durationMs: measureDurationMs(start),
+            });
+            return sandbox.sandboxId;
+          } catch (err) {
+            logE2bExecution({
+              ...e2bTelemetry,
+              operation: "get-sandbox-id",
+              ok: false,
+              durationMs: measureDurationMs(start),
+              failureCategory: classifyE2bError(err, "create"),
+            });
+            throw err;
+          }
+        }),
     });
 
-    // debug
-    // After creating the sandbox
-const sandbox = await getSandbox(sandboxId);
+    if (previousSnapshot.invalidHistoricalEntries.length > 0) {
+      logger.warn("code-agent", "Skipped invalid historical file entries", {
+        projectId: event.data.projectId,
+        userMessageId: event.data.userMessageId,
+        count: previousSnapshot.invalidHistoricalEntries.length,
+        invalidEntries: previousSnapshot.invalidHistoricalEntries,
+      });
+    }
 
-// List all files currently in the sandbox
-try {
-  const fileList = await sandbox.files.list("."); // E2B API to list files in root directory
-  console.log("🗂 Sandbox files:", fileList);
-} catch (err) {
-  console.error("❌ Could not list sandbox files:", err);
-}
+    const restoreResult = await executeRestoreProjectFiles({
+      files: previousSnapshot.files,
+      sandboxId,
+      getSandbox,
+      step,
+      telemetry: e2bTelemetry,
+    });
 
-// Check working directory
-try {
-  const cwd = await sandbox.commands.run("pwd");
-  console.log("📂 Sandbox working directory:", cwd);
-} catch (err) {
-  console.error("❌ Could not get working directory:", err);
-}
+    if (!restoreResult.ok) {
+      logger.error("code-agent", "Project file restoration failed", {
+        projectId: event.data.projectId,
+        userMessageId: event.data.userMessageId,
+        error: restoreResult.error,
+        failedFiles: restoreResult.failedFiles,
+      });
+
+      await step.run("save-restore-error", async () => {
+        return await prisma.message.create({
+          data: {
+            projectId: event.data.projectId,
+            content:
+              "Something went wrong while restoring your previous project files. Please try again.",
+            role: "ASSISTANT",
+            type: "ERROR",
+          },
+        });
+      });
+
+      if (event.data.userMessageId) {
+        await step.run("refund-restore-error", async () => {
+          let userId = event.data.userId;
+          if (!userId) {
+            const project = await prisma.project.findUnique({
+              where: { id: event.data.projectId },
+              select: { userId: true },
+            });
+            userId = project?.userId;
+          }
+          if (userId) {
+            await refundCreditForUserMessage({
+              userId,
+              userMessageId: event.data.userMessageId,
+              originalWindowExpire: event.data.originalWindowExpire,
+              prismaClient: prisma,
+            });
+          }
+        });
+      }
+
+      return {
+        url: null,
+        title: "Error",
+        files: {},
+        summary: "",
+        error: restoreResult.error,
+      };
+    }
 
     const previousMessages = await step.run("get-previous-messages", async () => {
-      const formattedMessages: Message[] = [];
-
-        const messages = await prisma.message.findMany({
-          where: {
-            projectId: event.data.projectId,
-          },
-          orderBy: {
-            createdAt: "desc",
-          },
-          take:5,
-        });
-
-        for( const message of messages){
-          formattedMessages.push({
-            type: "text",
-            role: message.role === "ASSISTANT" ? "assistant" : "user",
-            content: message.content,
-          })
-        }
-
-        return formattedMessages.reverse();
-      
+      return (await loadPreviousConversationMessages({
+        projectId: event.data.projectId,
+        userMessageId: event.data.userMessageId,
+        prisma,
+        take: 5,
+      })) as Message[];
     });
+
+    const restoredFilePaths = Object.keys(previousSnapshot.files);
 
     const state = createState<AgentState>(
       {
-        summary : "",
-        files:{},
+        summary: "",
+        files: { ...previousSnapshot.files },
+        unresolvedFileErrors: {},
       },
       {
         messages: previousMessages,
-      },
+      }
     );
-    
+
     const codeagent = createAgent<AgentState>({
       name: "code-agent",
       description: "An expert coding agent",
-      system: PROMPT,
+      system: buildAgentSystemPrompt(PROMPT, restoredFilePaths),
       model: openai({
-         model: "gpt-4o",
-         defaultParameters: { temperature: 0.5 },
-        }),
+        model: "gpt-4o",
+        defaultParameters: { temperature: 0.5 },
+      }),
       tools: [
         createTool({
           name: "terminal",
           description: "Use terminal to run commands",
           parameters: z.object({
             command: z.string(),
+          }),
+
+          handler: async (
+            { command },
+            { step, network }: Tool.Options<AgentState>
+          ) => {
+            const toolResult = await executeTerminalTool({
+              command,
+              sandboxId,
+              getSandbox,
+              step,
+              telemetry: e2bTelemetry,
+            });
+
+            if (network) {
+              network.state.data.unresolvedFileErrors = reconcileTerminalRecovery(
+                network.state.data.unresolvedFileErrors || {},
+                command,
+                toolResult
+              );
+            }
+
+            return toolResult;
+          },
         }),
 
-        handler: async ({ command }, { step }) => {
-          return await step?.run("terminal", async () => {
-            const buffers = { stdout: "" , stderr: "" };
+        createTool({
+          name: "createOrUpdateFiles",
+          description: "Create or update files in the sandbox",
+          parameters: z.object({
+            files: z.array(
+              z.object({
+                path: z.string(),
+                content: z.string(),
+              })
+            ),
+          }),
+          handler: async (
+            { files },
+            { step, network }: Tool.Options<AgentState>
+          ) => {
+            const toolResult = await executeCreateOrUpdateFilesTool({
+              files,
+              sandboxId,
+              getSandbox,
+              network,
+              step,
+              telemetry: e2bTelemetry,
+            });
 
-            try {
-              const sandbox = await getSandbox(sandboxId);
-              const result = await sandbox.commands.run(command, {
-                onStdout : (data : string) =>{
-                  buffers.stdout += data;
-                },
-                onStderr: (data : string) =>{
-                  buffers.stderr += data;
-                }
-              });
+            if (network) {
+              network.state.data.unresolvedFileErrors = reconcileFileWriteErrors(
+                network.state.data.unresolvedFileErrors || {},
+                toolResult
+              );
             }
-            catch (e) {
-              console.error(
-                `Command failed: ${command} with error: ${e} \nstdout: ${buffers.stdout} \nstderr: ${buffers.stderr}`
-              )
-            }
-          });
-        }
-      }),
 
-      createTool({
-        name: "createOrUpdateFiles",
-        description: "Create or update files in the sandbox",
-        parameters: z.object({
-          files: z.array(
-            z.object({
-              path : z.string(),
-              content: z.string(),
-            }),
-          ),
+            return toolResult;
+          },
         }),
-        handler: async ({ files }, { step, network }: Tool.Options<AgentState> ) => {
-          const newFiles = await step?.run("CreateOrUpdateFiles", async () => {
-            try{
-              const updatedFiles = network.state.data.files || {};
-              const sandbox = await getSandbox(sandboxId);
-
-                function sanitizeCode(content: string) {
-                  return content.replace(/```(typescript|tsx|js|javascript)?/g, "").trim();
-              }
-
-              for (const file of files) {
-                file.content = sanitizeCode(file.content);
-                await sandbox.files.write(file.path, file.content);
-                updatedFiles[file.path] = file.content;
-              }
-              return updatedFiles;
-              
-            }
-            catch (e) {
-              return "Error: " + e;
-            }
-          });
-
-          if(typeof newFiles === "object"){
-            network.state.data.files = newFiles;
-          }
-
-        }
-      }),
-      createTool({
-        name: "readFiles",
-        description: "Read Files from the sandbox",
-        parameters:z.object({
-          files: z.array(z.string()),
-
+        createTool({
+          name: "readFiles",
+          description: "Read project-relative files from the sandbox",
+          parameters: z.object({
+            files: z.array(z.string()),
+          }),
+          handler: async ({ files }, { step }) => {
+            return await executeReadFilesTool({
+              files,
+              sandboxId,
+              getSandbox,
+              step,
+              telemetry: e2bTelemetry,
+            });
+          },
         }),
-        handler: async ({ files }, {step}) =>{
-          return await step?.run("readFiles", async () => {
-            try{
-              const sandbox = await getSandbox(sandboxId);
-              const contents = [];
-              for (const file of files){
-                const content = await sandbox.files.read(file);
-                contents.push({ path: file, content});
-
-              }
-              return JSON.stringify(contents);
-            }catch (e){
-              return "Error: "+e;
-            }
-          });
-        }
-
-      })
-
       ],
       lifecycle: {
-        onResponse: async ({ result, network}) => {
-          const lastAssistantTextMessageText = 
+        onResponse: async ({ result, network }) => {
+          const lastAssistantTextMessageText =
             await lastAssistantTextMessageContent(result);
 
-            if(lastAssistantTextMessageText && network) {
-              if(lastAssistantTextMessageText.includes("<task_summary>")) {
-                network.state.data.summary= lastAssistantTextMessageText
-              }
+          if (lastAssistantTextMessageText && network) {
+            if (lastAssistantTextMessageText.includes("<task_summary>")) {
+              network.state.data.summary = lastAssistantTextMessageText;
             }
+          }
 
-            return result;
+          return result;
         },
       },
-  
     });
 
     const network = createNetwork<AgentState>({
@@ -217,24 +367,54 @@ try {
           return;
         }
         return codeagent;
-      }
+      },
     });
 
     const result = await network.run(event.data.value, { state });
 
+    const isError = !shouldPersistFragment({
+      summary: result.state.data.summary,
+      files: result.state.data.files,
+      restoredFileCount: restoredFilePaths.length,
+      unresolvedFileErrors: result.state.data.unresolvedFileErrors || {},
+    });
 
+    if (isError) {
+      await step.run("save-result", async () => {
+        return await saveGenerationResult({
+          projectId: event.data.projectId,
+          isError: true,
+          prisma,
+        });
+      });
 
-    // 9.53.28
+      await step.run("log-usage-metrics", async () => {
+        const usageMetrics = aggregateUsageFromAgentResults(result.state.results);
+        logger.info("code-agent", "AI generation token usage", {
+          projectId: event.data.projectId,
+          userId: event.data.userId ?? null,
+          userMessageId: event.data.userMessageId ?? null,
+          ...usageMetrics,
+        });
+        return usageMetrics;
+      });
+
+      return {
+        url: null,
+        title: "Error",
+        files: result.state.data.files,
+        summary: result.state.data.summary,
+      };
+    }
+
     const fragmentTitleGenerator = createAgent({
       name: "fragment-title-generator",
       description: "A fragment title generator",
       system: FRAGMENT_TITLE_PROMPT,
       model: openai({
         model: "gpt-4o-mini",
-      })
-
-
-    })
+      }),
+    });
 
     const responseGenerator = createAgent({
       name: "response-generator",
@@ -242,86 +422,104 @@ try {
       system: RESPONSE_PROMPT,
       model: openai({
         model: "gpt-4o-mini",
-      })
-
-
+      }),
     });
 
-    const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(result.state.data.summary);
-    const { output: responseOutput } = await responseGenerator.run(result.state.data.summary);
-    const generateFragmentTitle = () => {
-      if (fragmentTitleOutput[0].type !== "text") {
-        return "Fragment";
-      }
+    const { sandboxUrl, fragmentTitleResult, responseResult } =
+      await runParallelCompletion({
+        resolveUrl: () =>
+          step.run("get-sandbox-url", async () => {
+            const start = performance.now();
+            try {
+              const url = await resolveSandboxUrl(sandboxId, getSandbox);
+              logE2bExecution({
+                ...e2bTelemetry,
+                sandboxId,
+                operation: "get-sandbox-url",
+                ok: true,
+                durationMs: measureDurationMs(start),
+              });
+              return url;
+            } catch (err) {
+              logE2bExecution({
+                ...e2bTelemetry,
+                sandboxId,
+                operation: "get-sandbox-url",
+                ok: false,
+                durationMs: measureDurationMs(start),
+                failureCategory: classifyE2bError(err, "connect"),
+              });
+              throw err;
+            }
+          }),
+        generateTitle: () =>
+          fragmentTitleGenerator
+            .run(result.state.data.summary)
+            .catch((err) => {
+              logger.warn(
+                "code-agent",
+                "Fragment title generation failed, using fallback",
+                {
+                  projectId: event.data.projectId,
+                  userMessageId: event.data.userMessageId,
+                  error: err,
+                }
+              );
+              return null;
+            }),
+        generateResponse: () =>
+          responseGenerator
+            .run(result.state.data.summary)
+            .catch((err) => {
+              logger.warn(
+                "code-agent",
+                "Response generation failed, using fallback",
+                {
+                  projectId: event.data.projectId,
+                  userMessageId: event.data.userMessageId,
+                  error: err,
+                }
+              );
+              return null;
+            }),
+      });
 
-      if (Array.isArray(fragmentTitleOutput[0].content)) {
-        return fragmentTitleOutput[0].content.map((txt) => txt).join("")
-      } else{
-        return fragmentTitleOutput[0].content;
-      }
-    }
+    const fragmentTitleOutput = fragmentTitleResult?.output ?? [];
+    const responseOutput = responseResult?.output ?? [];
 
-      const generateResponse = () => {
-      if (responseOutput[0].type !== "text") {
-        return "Response";
-      }
+    const title = extractAgentOutputText(fragmentTitleOutput, "Fragment");
+    const content = extractAgentOutputText(responseOutput, "Response");
 
-      if (Array.isArray(responseOutput[0].content)) {
-        return responseOutput[0].content.map((txt) => txt).join("")
-      } else{
-        return responseOutput[0].content;
-      }
-    }
-
-    const isError = 
-      !result.state.data.summary ||
-      Object.keys(result.state.data.files || {}).length === 0;
-
-
-    const sandboxUrl = await step.run("get-sandbox-url" , async () => {
-      const sandbox = await getSandbox(sandboxId);
-      const host = sandbox.getHost(3000);
-      return `https://${host}`;
+    await step.run("save-result", async () => {
+      return await saveGenerationResult({
+        projectId: event.data.projectId,
+        isError: false,
+        sandboxUrl,
+        title,
+        response: content,
+        files: result.state.data.files,
+        prisma,
+      });
     });
 
-    await step.run("save-result", async () =>{
-
-
-      if(isError){
-        return await prisma.message.create({
-          data: {
-            projectId: event.data.projectId,
-            content: "Something went wrong.Please try again",
-            role:"ASSISTANT",
-            type: "ERROR",
-          },
-        });
-      }
-
-
-      return await prisma.message.create({
-        data: {
-          projectId: event.data.projectId,
-          content : generateResponse(),
-          role: "ASSISTANT",
-          type: "RESULT",
-          fragments: {
-            create: {
-              sandboxUrl: sandboxUrl,
-              title: generateFragmentTitle(),
-              files: result.state.data.files,
-            },
-          },
-        },
-      })
+    await step.run("log-usage-metrics", async () => {
+      const usageMetrics = aggregateUsageFromAgentResults([
+        ...result.state.results,
+        fragmentTitleResult,
+        responseResult,
+      ]);
+      logger.info("code-agent", "AI generation token usage", {
+        projectId: event.data.projectId,
+        userId: event.data.userId ?? null,
+        userMessageId: event.data.userMessageId ?? null,
+        ...usageMetrics,
+      });
+      return usageMetrics;
     });
-
-
-    
 
     return {
       url: sandboxUrl,
-      title: "Fragment",
+      title,
       files: result.state.data.files,
       summary: result.state.data.summary,
     };
